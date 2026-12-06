@@ -350,7 +350,7 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
     set_remote(state.inner(), Some(session.clone()))?;
 
     let detail = format!(
-        "External mode (manual-mapped payload). Resolving Roblox ScriptContext/Luau state for {}. Stop is cooperative; Hyperion may kill unstable sessions.",
+        "External mode (no DLL/PE injected). Resolving Roblox ScriptContext/Luau state for {}. Stop is cooperative; Hyperion may kill unstable sessions.",
         process.client_version
     );
     let status = AttachStatus {
