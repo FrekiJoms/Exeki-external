@@ -1,0 +1,16 @@
+{
+  "client": "Roblox 0.749.0.7491426",
+  "notes": "RVAs for RobloxPlayerBeta.exe 0.749.0.7491426 (version-a6be0dc9d0dd480e). Refresh these values after a client update.",
+  "nilobject": 109416568,
+  "dummynode": 109416240,
+  "get_lua_state": 21246192,
+  "opcode_table": 121689696,
+  "whjs_vtable": 119145968,
+  "task_scheduler": 150043224,
+  "luau_execute": 37401600,
+  "require_bypass": 2608,
+  "to_resume": 2552,
+  "job_script_context": 448,
+  "jobs_begin": 200,
+  "jobs_end": 208
+}

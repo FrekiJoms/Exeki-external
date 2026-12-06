@@ -1,0 +1,1011 @@
+#include "luau_host.h"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "lua.h"
+#include "lualib.h"
+#include "lapi.h"
+#include "lobject.h"
+#include "lstate.h"
+
+#include "Luau/BytecodeBuilder.h"
+#include "Luau/BytecodeUtils.h"
+#include "Luau/Compiler.h"
+
+#include "pipe.h"
+
+#include <winhttp.h>
+
+namespace exeki {
+namespace {
+
+constexpr size_t kMaxSource = 1024 * 1024;
+constexpr size_t kMaxOutput = 1024 * 1024;
+constexpr size_t kMaxEvents = 2'000;
+constexpr size_t kMaxPending = 8;
+constexpr size_t kExtraSpaceSize = 0xA8;
+
+uintptr_t kMaxCapabilities = static_cast<uintptr_t>(~uintptr_t{0});
+
+struct Config {
+    uint64_t target_base = 0;
+    uint64_t nil_object = 0;
+    uint64_t dummy_node = 0;
+    uint64_t opcode_table = 0;
+    uint64_t get_lua_state = 0;
+    uint64_t whjs_vtable = 0;
+    uint64_t task_scheduler = 0;
+    uint64_t luau_execute = 0;
+    uint32_t jobs_begin = 0;
+    uint32_t jobs_end = 0;
+    uint32_t require_bypass = 0;
+    uint32_t job_script_context = 0;
+};
+
+Config g_config;
+std::shared_ptr<Pipe> g_pipe;
+HostEmitter g_emitter;
+std::atomic<bool> g_ready{false};
+std::atomic<bool> g_shutdown{false};
+std::thread g_warmup;
+lua_State* g_root = nullptr;
+
+struct RunState {
+    std::string id;
+    std::string source;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> error_emitted{false};
+    std::atomic<bool> completed_emitted{false};
+    std::atomic<size_t> events{0};
+    std::atomic<size_t> bytes{0};
+    std::atomic<bool> limit_reported{false};
+};
+
+std::mutex g_state_mutex;
+std::deque<std::shared_ptr<RunState>> g_queue;
+std::unordered_map<std::string, std::shared_ptr<RunState>> g_runs;
+
+bool readable(uint64_t address, size_t size) {
+    if (!address || size == 0) return false;
+    if (address > UINTPTR_MAX - size) return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info))) return false;
+    if (info.State != MEM_COMMIT) return false;
+    if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress);
+    const uint64_t region_end = start + info.RegionSize;
+    return address + size <= region_end;
+}
+
+template <typename T>
+bool read_value(uint64_t address, T& value) {
+    if (!readable(address, sizeof(T))) return false;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(T));
+    return true;
+}
+
+void emit(const std::string& kind, const std::string& run_id, const std::string& text) {
+    const HostEmitter emitter = g_emitter;
+    if (!emitter) return;
+    try {
+        emitter(kind, run_id, text);
+    } catch (...) {
+        // The pipe layer reports its own failures; the scheduler thread must
+        // never unwind because a client disconnected.
+    }
+}
+
+std::shared_ptr<RunState> find_run(const std::string& id) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    const auto it = g_runs.find(id);
+    return it == g_runs.end() ? nullptr : it->second;
+}
+
+void remove_run(const std::shared_ptr<RunState>& state) {
+    if (!state) return;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    const auto it = g_runs.find(state->id);
+    if (it != g_runs.end() && it->second == state) g_runs.erase(it);
+}
+
+void emit_run(const std::shared_ptr<RunState>& state, const std::string& kind, const std::string& text,
+              bool force = false) {
+    if (!state) return;
+    if (!force) {
+        const size_t events = state->events.fetch_add(1) + 1;
+        const size_t bytes = state->bytes.fetch_add(text.size()) + text.size();
+        if (events > kMaxEvents || bytes > kMaxOutput) {
+            if (!state->limit_reported.exchange(true)) {
+                emit("warning", state->id, "Output limit reached; further output is discarded.");
+            }
+            return;
+        }
+    }
+    emit(kind, state->id, text);
+}
+
+void finish_run(const std::shared_ptr<RunState>& state) {
+    if (!state) return;
+    state->completed_emitted.store(true);
+    remove_run(state);
+}
+
+std::string upvalue_string(lua_State* L) {
+    size_t length = 0;
+    const char* value = lua_tolstring(L, lua_upvalueindex(1), &length);
+    return value ? std::string(value, length) : std::string();
+}
+
+std::string argument_string(lua_State* L, int index) {
+    size_t length = 0;
+    const char* value = luaL_tolstring(L, index, &length);
+    if (!value) return {};
+    std::string result(value, length);
+    lua_pop(L, 1);
+    return result;
+}
+
+void set_global(lua_State* L, const char* name, lua_CFunction function, const std::string* upvalue) {
+    if (upvalue) {
+        lua_pushlstring(L, upvalue->data(), upvalue->size());
+        lua_pushcclosure(L, function, name, 1);
+    } else {
+        lua_pushcclosure(L, function, name, 0);
+    }
+    lua_setglobal(L, name);
+}
+
+int l_print(lua_State* L) {
+    const std::string id = upvalue_string(L);
+    const std::shared_ptr<RunState> state = find_run(id);
+    if (!state) return 0;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+        luaL_error(L, "__exeki_cancelled");
+        return 0;
+    }
+
+    std::string text;
+    const int count = lua_gettop(L);
+    for (int index = 1; index <= count; ++index) {
+        size_t length = 0;
+        const char* value = luaL_tolstring(L, index, &length);
+        if (!value) continue;
+        if (index > 1) text.push_back('\t');
+        text.append(value, length);
+        lua_pop(L, 1);
+        if (text.size() > 64 * 1024) {
+            text.append("...");
+            break;
+        }
+    }
+    emit_run(state, "output", text);
+    return 0;
+}
+
+int l_warn(lua_State* L) {
+    const std::string id = upvalue_string(L);
+    const std::shared_ptr<RunState> state = find_run(id);
+    if (!state) return 0;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+        luaL_error(L, "__exeki_cancelled");
+        return 0;
+    }
+
+    std::string text;
+    const int count = lua_gettop(L);
+    for (int index = 1; index <= count; ++index) {
+        size_t length = 0;
+        const char* value = luaL_tolstring(L, index, &length);
+        if (!value) continue;
+        if (index > 1) text.push_back('\t');
+        text.append(value, length);
+        lua_pop(L, 1);
+        if (text.size() > 64 * 1024) {
+            text.append("...");
+            break;
+        }
+    }
+    emit_run(state, "warning", text);
+    return 0;
+}
+
+int l_error(lua_State* L) {
+    const std::string id = upvalue_string(L);
+    const std::shared_ptr<RunState> state = find_run(id);
+    if (!state) return 0;
+    if (state->cancelled.load(std::memory_order_relaxed)) return 0;
+    if (state->error_emitted.exchange(true)) return 0;
+    emit_run(state, "error", argument_string(L, 1), true);
+    return 0;
+}
+
+int l_done(lua_State* L) {
+    (void)L;
+    const std::string id = upvalue_string(L);
+    const std::shared_ptr<RunState> state = find_run(id);
+    if (!state) return 0;
+    if (state->completed_emitted.exchange(true)) return 0;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+        emit_run(state, "stopped", "Run cancelled.", true);
+    } else {
+        emit_run(state, "completed", "", true);
+    }
+    remove_run(state);
+    return 0;
+}
+
+int l_status(lua_State* L) {
+    emit("status", "", argument_string(L, 1));
+    return 0;
+}
+
+class RuntimeEncoder final : public Luau::BytecodeEncoder {
+public:
+    void encode(uint32_t* data, size_t count) override {
+        const auto* lookup = reinterpret_cast<const uint8_t*>(Offsets::Luau::OpcodeLookupTable);
+        if (!lookup) return;
+        for (size_t index = 0; index < count;) {
+            const uint8_t opcode = LUAU_INSN_OP(data[index]);
+            const uint8_t slot = static_cast<uint8_t>(opcode * 227);
+            data[index] = (data[index] & ~0xFFu) | lookup[slot];
+            index += Luau::getOpLength(static_cast<LuauOpcode>(opcode));
+        }
+    }
+};
+
+std::string wrap_source(const std::string& source) {
+    std::string wrapped;
+    wrapped.reserve(source.size() + 256);
+    wrapped += "local __exeki_fn = function(...) ";
+    wrapped += source;
+    wrapped += "\nend\n";
+    wrapped += "local __exeki_ok, __exeki_err = pcall(__exeki_fn)\n";
+    wrapped += "if not __exeki_ok then __exeki_error(tostring(__exeki_err)) end\n";
+    wrapped += "__exeki_done()\n";
+    return wrapped;
+}
+
+std::string compile_chunk(const std::string& source) {
+    static const char* mutable_globals[] = {
+        "Game", "Workspace", "game", "plugin", "script", "shared", "workspace", "_G", "_ENV", nullptr,
+    };
+
+    Luau::CompileOptions options;
+    options.debugLevel = 2;
+    options.optimizationLevel = 1;
+    options.mutableGlobals = mutable_globals;
+    options.vectorLib = "Vector3";
+    options.vectorCtor = "new";
+    options.vectorType = "Vector3";
+
+    RuntimeEncoder encoder;
+    return Luau::compile(source, options, {}, &encoder);
+}
+
+bool schedule_closure(lua_State* T, const char* field, std::string& error) {
+    lua_getglobal(T, "task");
+    if (!lua_istable(T, -1)) {
+        lua_pop(T, 1);
+        error = "Roblox's task library is not available on this thread.";
+        return false;
+    }
+    lua_getfield(T, -1, field);
+    if (!lua_isfunction(T, -1)) {
+        lua_pop(T, 2);
+        error = std::string("Roblox's task.") + field + " is not available on this thread.";
+        return false;
+    }
+    lua_remove(T, -2);
+    lua_insert(T, -2);
+
+    const int status = lua_pcall(T, 1, 0, 0);
+    if (status != LUA_OK) {
+        const char* value = lua_tostring(T, -1);
+        error = value ? value : "task scheduling failed.";
+        lua_pop(T, 1);
+        return false;
+    }
+    return true;
+}
+
+bool configure_extra_space(lua_State* L, lua_State* T, std::string& error) {
+    if (T->userdata) return true;
+
+    if (L->global->cb.userthread) {
+        error = "Roblox created the thread without an extra-space block; the installed callback path is incompatible.";
+        return false;
+    }
+
+    RobloxExtraSpace* parent = L->userdata;
+    if (!parent || !parent->SharedExtraSpace) {
+        error = "The parent Lua thread has no Roblox extra-space block to inherit.";
+        return false;
+    }
+
+    auto* block = static_cast<RobloxExtraSpace*>(
+        VirtualAlloc(nullptr, kExtraSpaceSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!block) {
+        error = "VirtualAlloc failed for the thread extra-space block.";
+        return false;
+    }
+
+    block->SharedExtraSpace = parent->SharedExtraSpace;
+    block->Capabilities = parent->Capabilities;
+    block->Identity = parent->Identity;
+    T->userdata = block;
+    return true;
+}
+
+void set_thread_capabilities(lua_State* T) {
+    if (!T->userdata) return;
+    T->userdata->Identity = 8;
+    // Roblox stores a pointer to the capability mask, not the mask itself.
+    T->userdata->Capabilities = reinterpret_cast<uintptr_t>(&kMaxCapabilities);
+}
+
+void set_proto_capabilities(Proto* proto) {
+    if (!proto) return;
+    proto->userdata = &kMaxCapabilities;
+    for (int index = 0; index < proto->sizep; ++index) {
+        set_proto_capabilities(proto->p[index]);
+    }
+}
+
+bool anchor_thread(lua_State* L, int& reference) {
+    reference = lua_ref(L, -1);
+    lua_pop(L, 1);
+    return reference > LUA_REFNIL;
+}
+
+bool validate_profile(std::string& error) {
+    if (!g_config.target_base) {
+        error = "The Roblox image base was not supplied.";
+        return false;
+    }
+    if (!g_config.nil_object || !g_config.dummy_node || !g_config.opcode_table ||
+        !g_config.get_lua_state || !g_config.whjs_vtable || !g_config.task_scheduler ||
+        !g_config.luau_execute) {
+        error = "The runtime profile is missing one or more required offsets.";
+        return false;
+    }
+    if (!g_config.jobs_begin || !g_config.jobs_end || !g_config.require_bypass ||
+        !g_config.job_script_context) {
+        error = "The runtime profile is missing one or more structural offsets.";
+        return false;
+    }
+    if (!readable(g_config.target_base, 0x1000)) {
+        error = "The Roblox image base is not readable.";
+        return false;
+    }
+
+    const auto byte = [](uint64_t address) { return *reinterpret_cast<const uint8_t*>(address); };
+    if (!readable(g_config.nil_object, 1) || byte(g_config.nil_object) != 0) {
+        error = "LuaO_NilObject does not look like the nil sentinel.";
+        return false;
+    }
+    if (!readable(g_config.dummy_node, 1) || byte(g_config.dummy_node) != 0) {
+        error = "LuaH_DummyNode does not look like the empty table node.";
+        return false;
+    }
+    if (!readable(g_config.opcode_table, 256)) {
+        error = "The opcode lookup table is not readable.";
+        return false;
+    }
+    uint8_t seen[256] = {};
+    size_t distinct = 0;
+    for (size_t index = 0; index < 256; ++index) {
+        const uint8_t value = byte(g_config.opcode_table + index);
+        if (!seen[value]) {
+            seen[value] = 1;
+            ++distinct;
+        }
+    }
+    if (distinct < 8) {
+        error = "The opcode lookup table does not look like an opcode permutation.";
+        return false;
+    }
+    if (!readable(g_config.get_lua_state, 16) || !readable(g_config.luau_execute, 16)) {
+        error = "A required Roblox function address is not readable.";
+        return false;
+    }
+    if (!readable(g_config.task_scheduler, sizeof(uint64_t))) {
+        error = "The TaskScheduler global is not readable.";
+        return false;
+    }
+    return true;
+}
+
+uint64_t find_script_context() {
+    uint64_t scheduler = 0;
+    if (!read_value(g_config.task_scheduler, scheduler) || !scheduler) return 0;
+
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    if (!read_value(scheduler + g_config.jobs_begin, begin)) return 0;
+    if (!read_value(scheduler + g_config.jobs_end, end)) return 0;
+    if (!begin || end <= begin) return 0;
+
+    const uint64_t span = end - begin;
+    if (span % sizeof(uint64_t) != 0) return 0;
+    const uint64_t count = span / sizeof(uint64_t);
+    if (!count || count > 8192) return 0;
+
+    for (uint64_t index = 0; index < count; ++index) {
+        uint64_t job = 0;
+        if (!read_value(begin + index * sizeof(uint64_t), job) || !job) continue;
+        uint64_t vtable = 0;
+        if (!read_value(job, vtable)) continue;
+        if (vtable != g_config.target_base + g_config.whjs_vtable) continue;
+
+        uint64_t script_context = 0;
+        if (!read_value(job + g_config.job_script_context, script_context) || !script_context) continue;
+        if (!readable(script_context, 0x1000)) continue;
+        return script_context;
+    }
+    return 0;
+}
+
+lua_State* find_lua_state(uint64_t script_context) {
+    if (!readable(script_context + g_config.require_bypass, 1)) return nullptr;
+    *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
+
+    using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
+    const auto getter = reinterpret_cast<Getter>(g_config.get_lua_state);
+    uint64_t null = 0;
+    lua_State* state = getter(script_context, &null, &null);
+    if (!state || !readable(reinterpret_cast<uint64_t>(state), sizeof(lua_State))) return nullptr;
+
+    const int stack_size = state->stacksize;
+    if (state->status != LUA_OK || !state->stack || stack_size <= 0 || stack_size > 1'000'000) {
+        return nullptr;
+    }
+    if (!readable(reinterpret_cast<uint64_t>(state->stack), sizeof(TValue) * 8)) return nullptr;
+    if (!readable(reinterpret_cast<uint64_t>(state->global), sizeof(global_State))) return nullptr;
+    return state;
+}
+
+static std::wstring widen_utf8(const std::string& value) {
+    if (value.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                           static_cast<int>(value.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                        static_cast<int>(value.size()), wide.data(), needed);
+    return wide;
+}
+
+struct HttpGetResult {
+    bool ok = false;
+    std::string body;
+    std::string error;
+};
+
+static HttpGetResult http_get(const std::string& url_utf8, size_t max_bytes) {
+    HttpGetResult out;
+    const std::wstring url = widen_utf8(url_utf8);
+    if (url.empty()) {
+        out.error = "HttpGet: URL must be valid UTF-8";
+        return out;
+    }
+
+    HMODULE winhttp = GetModuleHandleW(L"winhttp.dll");
+    if (!winhttp) winhttp = LoadLibraryW(L"winhttp.dll");
+    if (!winhttp) {
+        out.error = "HttpGet: winhttp.dll is unavailable";
+        return out;
+    }
+
+    using FnOpen = HINTERNET(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    using FnCrackUrl = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS);
+    using FnConnect = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+    using FnOpenRequest = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+    using FnSetOption = BOOL(WINAPI*)(HINTERNET, DWORD, LPVOID, DWORD);
+    using FnSetTimeouts = BOOL(WINAPI*)(HINTERNET, int, int, int, int);
+    using FnSendRequest = BOOL(WINAPI*)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+    using FnReceiveResponse = BOOL(WINAPI*)(HINTERNET, LPVOID);
+    using FnQueryHeaders = BOOL(WINAPI*)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+    using FnQueryDataAvailable = BOOL(WINAPI*)(HINTERNET, LPDWORD);
+    using FnReadData = BOOL(WINAPI*)(HINTERNET, LPVOID, DWORD, LPDWORD);
+    using FnCloseHandle = BOOL(WINAPI*)(HINTERNET);
+
+    auto pOpen = reinterpret_cast<FnOpen>(GetProcAddress(winhttp, "WinHttpOpen"));
+    auto pCrackUrl = reinterpret_cast<FnCrackUrl>(GetProcAddress(winhttp, "WinHttpCrackUrl"));
+    auto pConnect = reinterpret_cast<FnConnect>(GetProcAddress(winhttp, "WinHttpConnect"));
+    auto pOpenRequest = reinterpret_cast<FnOpenRequest>(GetProcAddress(winhttp, "WinHttpOpenRequest"));
+    auto pSetOption = reinterpret_cast<FnSetOption>(GetProcAddress(winhttp, "WinHttpSetOption"));
+    auto pSetTimeouts = reinterpret_cast<FnSetTimeouts>(GetProcAddress(winhttp, "WinHttpSetTimeouts"));
+    auto pSendRequest = reinterpret_cast<FnSendRequest>(GetProcAddress(winhttp, "WinHttpSendRequest"));
+    auto pReceiveResponse = reinterpret_cast<FnReceiveResponse>(GetProcAddress(winhttp, "WinHttpReceiveResponse"));
+    auto pQueryHeaders = reinterpret_cast<FnQueryHeaders>(GetProcAddress(winhttp, "WinHttpQueryHeaders"));
+    auto pQueryDataAvailable = reinterpret_cast<FnQueryDataAvailable>(GetProcAddress(winhttp, "WinHttpQueryDataAvailable"));
+    auto pReadData = reinterpret_cast<FnReadData>(GetProcAddress(winhttp, "WinHttpReadData"));
+    auto pCloseHandle = reinterpret_cast<FnCloseHandle>(GetProcAddress(winhttp, "WinHttpCloseHandle"));
+    if (!pOpen || !pCrackUrl || !pConnect || !pOpenRequest || !pSetOption || !pSetTimeouts ||
+        !pSendRequest || !pReceiveResponse || !pQueryHeaders || !pQueryDataAvailable || !pReadData || !pCloseHandle) {
+        out.error = "HttpGet: WinHTTP exports are unavailable";
+        return out;
+    }
+
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = static_cast<DWORD>(-1);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!pCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &parts)) {
+        out.error = "HttpGet: invalid URL";
+        return out;
+    }
+
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    const std::wstring extra(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    path += extra;
+    if (path.empty()) path = L"/";
+
+    const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+    if (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        out.error = "HttpGet: only http/https URLs are supported";
+        return out;
+    }
+
+    const HINTERNET session = pOpen(L"Exeki/1.0",
+                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS,
+                                    0);
+    if (!session) {
+        out.error = "HttpGet: WinHttpOpen failed";
+        return out;
+    }
+    pSetTimeouts(session, 10000, 10000, 10000, 15000);
+
+    const HINTERNET conn = pConnect(session, host.c_str(), parts.nPort, 0);
+    if (!conn) {
+        pCloseHandle(session);
+        out.error = "HttpGet: connection failed";
+        return out;
+    }
+
+    const DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
+    const HINTERNET req = pOpenRequest(conn, L"GET", path.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       flags);
+    if (!req) {
+        pCloseHandle(conn);
+        pCloseHandle(session);
+        out.error = "HttpGet: could not create request";
+        return out;
+    }
+
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    pSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+
+    BOOL ok = pSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = pReceiveResponse(req, nullptr);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        pCloseHandle(req);
+        pCloseHandle(conn);
+        pCloseHandle(session);
+        out.error = "HttpGet: request failed (WinHTTP " + std::to_string(err) + ")";
+        return out;
+    }
+
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    pQueryHeaders(req,
+                  WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                  WINHTTP_HEADER_NAME_BY_INDEX,
+                  &status,
+                  &status_size,
+                  WINHTTP_NO_HEADER_INDEX);
+
+    std::string body;
+    for (;;) {
+        DWORD available = 0;
+        if (!pQueryDataAvailable(req, &available)) {
+            pCloseHandle(req);
+            pCloseHandle(conn);
+            pCloseHandle(session);
+            out.error = "HttpGet: failed reading response";
+            return out;
+        }
+        if (available == 0) break;
+        if (body.size() + static_cast<size_t>(available) > max_bytes) {
+            pCloseHandle(req);
+            pCloseHandle(conn);
+            pCloseHandle(session);
+            out.error = "HttpGet: response exceeded " + std::to_string(max_bytes) + " byte limit";
+            return out;
+        }
+        const size_t offset = body.size();
+        body.resize(offset + available);
+        DWORD read = 0;
+        if (!pReadData(req, body.data() + offset, available, &read)) {
+            pCloseHandle(req);
+            pCloseHandle(conn);
+            pCloseHandle(session);
+            out.error = "HttpGet: failed reading response body";
+            return out;
+        }
+        body.resize(offset + read);
+    }
+
+    pCloseHandle(req);
+    pCloseHandle(conn);
+    pCloseHandle(session);
+
+    if (status >= 400) {
+        out.error = "HttpGet: HTTP " + std::to_string(status);
+        return out;
+    }
+
+    out.ok = true;
+    out.body = std::move(body);
+    return out;
+}
+
+int l_httpget(lua_State* L) {
+    // Accept both HttpGet(url) and game:HttpGet(url) (self, url).
+    int arg = 1;
+    if (lua_gettop(L) >= 2 && lua_type(L, 1) != LUA_TSTRING) {
+        arg = 2;
+    }
+    size_t len = 0;
+    const char* url_c = luaL_checklstring(L, arg, &len);
+    const std::string url(url_c, len);
+
+    const HttpGetResult result = http_get(url, 4 * 1024 * 1024);
+    if (!result.ok) {
+        lua_pushnil(L);
+        lua_pushlstring(L, result.error.data(), result.error.size());
+        return 2;
+    }
+
+    lua_pushlstring(L, result.body.data(), result.body.size());
+    return 1;
+}
+
+int l_loadstring(lua_State* L) {
+    size_t length = 0;
+    const char* source = luaL_checklstring(L, 1, &length);
+    const char* chunkname = luaL_optstring(L, 2, "=loadstring");
+
+    std::string bytecode;
+    try {
+        bytecode = compile_chunk(std::string(source, length));
+    } catch (const std::exception& ex) {
+        lua_pushnil(L);
+        lua_pushfstring(L, "loadstring: %s", ex.what());
+        return 2;
+    } catch (...) {
+        lua_pushnil(L);
+        lua_pushstring(L, "loadstring: compile failed");
+        return 2;
+    }
+
+    const int load_status = luau_load(L, chunkname, bytecode.data(), bytecode.size(), 0);
+    if (load_status != LUA_OK) {
+        lua_pushnil(L);
+        lua_insert(L, -2);  // [nil, errmsg]
+        return 2;
+    }
+
+    Closure* closure = clvalue(L->top - 1);
+    if (closure && closure->l.p) {
+        set_proto_capabilities(closure->l.p);
+    }
+    return 1;
+}
+
+bool install_run_globals(lua_State* T, const std::shared_ptr<RunState>& state) {
+    set_global(T, "print", l_print, &state->id);
+    set_global(T, "warn", l_warn, &state->id);
+    set_global(T, "__exeki_error", l_error, &state->id);
+    set_global(T, "__exeki_done", l_done, &state->id);
+    set_global(T, "loadstring", l_loadstring, nullptr);
+    set_global(T, "load", l_loadstring, nullptr);
+    set_global(T, "HttpGet", l_httpget, nullptr);
+    set_global(T, "httpget", l_httpget, nullptr);
+    return true;
+}
+
+void fail_run(const std::shared_ptr<RunState>& state, const std::string& kind, const std::string& text) {
+    if (!state) return;
+    emit_run(state, kind, text, true);
+    emit_run(state, state->cancelled.load() ? "stopped" : "completed", "", true);
+    finish_run(state);
+}
+
+int l_pump(lua_State* L) {
+    (void)L;
+    if (g_shutdown.load()) return 0;
+
+    std::shared_ptr<RunState> state;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_queue.empty()) return 0;
+        state = g_queue.front();
+        g_queue.pop_front();
+    }
+    if (!state) return 0;
+
+    if (state->cancelled.load()) {
+        fail_run(state, "stopped", "Run cancelled.");
+        return 0;
+    }
+    if (!g_root) {
+        fail_run(state, "error", "The Roblox Lua state is unavailable.");
+        return 0;
+    }
+
+    try {
+        const std::string bytecode = compile_chunk(wrap_source(state->source));
+        state->source.clear();
+        state->source.shrink_to_fit();
+
+        const int original_top = lua_gettop(g_root);
+        lua_State* T = lua_newthread(g_root);
+        if (!T) {
+            fail_run(state, "error", "Roblox refused to create a Lua execution thread.");
+            return 0;
+        }
+
+        int reference = LUA_REFNIL;
+        if (!anchor_thread(g_root, reference)) {
+            lua_settop(g_root, original_top);
+            fail_run(state, "error", "Could not anchor the Lua execution thread.");
+            return 0;
+        }
+
+        std::string thread_error;
+        if (!configure_extra_space(g_root, T, thread_error)) {
+            lua_settop(g_root, original_top);
+            fail_run(state, "error", thread_error);
+            return 0;
+        }
+
+        set_thread_capabilities(T);
+        luaL_sandboxthread(T);
+        install_run_globals(T, state);
+
+        const int load_status = luau_load(T, "=exeki", bytecode.data(), bytecode.size(), 0);
+        lua_settop(g_root, original_top);
+        if (load_status != LUA_OK) {
+            const char* value = lua_tostring(T, -1);
+            const std::string message = value ? value : "Luau rejected the compiled chunk.";
+            lua_pop(T, 1);
+            fail_run(state, "compile_error", message);
+            return 0;
+        }
+
+        Closure* closure = clvalue(T->top - 1);
+        if (!closure || !closure->l.p) {
+            lua_pop(T, 1);
+            fail_run(state, "error", "Luau produced an invalid closure.");
+            return 0;
+        }
+        set_proto_capabilities(closure->l.p);
+
+        std::string schedule_error;
+        if (!schedule_closure(T, "defer", schedule_error)) {
+            fail_run(state, "error", schedule_error);
+            return 0;
+        }
+    } catch (const std::exception& exception) {
+        fail_run(state, "error", std::string("Exeki host failure: ") + exception.what());
+    } catch (...) {
+        fail_run(state, "error", "Exeki host failure while scheduling the chunk.");
+    }
+    return 0;
+}
+
+bool schedule_pump(lua_State* L, std::string& error) {
+    static const char* pump_source =
+        "task.spawn(function()\n"
+        "    while true do\n"
+        "        local ok, err = pcall(__exeki_pump)\n"
+        "        if not ok then __exeki_status('pump error: ' .. tostring(err)) end\n"
+        "        task.wait(0.05)\n"
+        "    end\n"
+        "end)\n";
+
+    const int original_top = lua_gettop(L);
+    lua_State* T = lua_newthread(L);
+    if (!T) {
+        error = "Roblox refused to create the scheduler thread.";
+        return false;
+    }
+
+    int reference = LUA_REFNIL;
+    if (!anchor_thread(L, reference)) {
+        lua_settop(L, original_top);
+        error = "Could not anchor the scheduler thread.";
+        return false;
+    }
+
+    if (!configure_extra_space(L, T, error)) {
+        lua_settop(L, original_top);
+        return false;
+    }
+    set_thread_capabilities(T);
+    luaL_sandboxthread(T);
+
+    set_global(T, "__exeki_pump", l_pump, nullptr);
+    set_global(T, "__exeki_status", l_status, nullptr);
+
+    const std::string bytecode = compile_chunk(pump_source);
+    const int load_status = luau_load(T, "=exeki-boot", bytecode.data(), bytecode.size(), 0);
+    lua_settop(L, original_top);
+    if (load_status != LUA_OK) {
+        const char* value = lua_tostring(T, -1);
+        error = value ? value : "Luau rejected the scheduler chunk.";
+        lua_pop(T, 1);
+        return false;
+    }
+
+    Closure* closure = clvalue(T->top - 1);
+    if (!closure || !closure->l.p) {
+        lua_pop(T, 1);
+        error = "Luau produced an invalid scheduler closure.";
+        return false;
+    }
+    set_proto_capabilities(closure->l.p);
+
+    if (!schedule_closure(T, "spawn", error)) return false;
+    return true;
+}
+
+void warmup_loop() {
+    using clock = std::chrono::steady_clock;
+    const clock::time_point deadline = clock::now() + std::chrono::seconds(60);
+
+    while (!g_shutdown.load()) {
+        const uint64_t script_context = find_script_context();
+        if (script_context) {
+            lua_State* state = find_lua_state(script_context);
+            if (state) {
+                g_root = state;
+                std::string error;
+                if (schedule_pump(state, error)) {
+                    g_ready.store(true);
+                    emit("status", "", "ready");
+                    return;
+                }
+                g_root = nullptr;
+                emit("status", "", std::string("error: ") + error);
+                return;
+            }
+        }
+
+        const clock::time_point now = clock::now();
+        if (now >= deadline) {
+            emit("status", "",
+                 "error: could not locate the Roblox Lua state. Join a game and attach again.");
+            return;
+        }
+        for (int tick = 0; tick < 20 && !g_shutdown.load(); ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
+
+}  // namespace
+
+bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmitter emitter, std::string& error) {
+    if (g_warmup.joinable()) {
+        error = "The executor host is already initialized.";
+        return false;
+    }
+
+    g_config.target_base = args.target_base;
+    g_config.nil_object = args.target_base + args.offset_nilobject;
+    g_config.dummy_node = args.target_base + args.offset_dummynode;
+    g_config.opcode_table = args.target_base + args.offset_opcode_table;
+    g_config.get_lua_state = args.target_base + args.offset_get_lua_state;
+    g_config.whjs_vtable = args.target_base + args.offset_whjs_vtable;
+    g_config.task_scheduler = args.target_base + args.offset_task_scheduler;
+    g_config.luau_execute = args.target_base + args.offset_luau_execute;
+    g_config.jobs_begin = args.offset_jobs_begin;
+    g_config.jobs_end = args.offset_jobs_end;
+    g_config.require_bypass = args.offset_require_bypass;
+    g_config.job_script_context = args.offset_job_script_context;
+
+    if (!validate_profile(error)) return false;
+
+    ExekiLuau::SetRuntimeOffsets(g_config.nil_object, g_config.dummy_node, g_config.opcode_table,
+                                 g_config.luau_execute);
+
+    g_pipe = std::move(pipe);
+    g_emitter = std::move(emitter);
+    g_ready.store(false);
+    g_shutdown.store(false);
+
+    try {
+        g_warmup = std::thread(warmup_loop);
+    } catch (const std::exception& exception) {
+        error = std::string("Could not start the Roblox locator thread: ") + exception.what();
+        return false;
+    }
+    return true;
+}
+
+void HostShutdown() {
+    g_shutdown.store(true);
+    g_ready.store(false);
+    if (g_warmup.joinable()) {
+        if (g_warmup.get_id() != std::this_thread::get_id()) {
+            g_warmup.join();
+        } else {
+            g_warmup.detach();
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (const auto& entry : g_runs) {
+        if (entry.second) entry.second->cancelled.store(true);
+    }
+    g_queue.clear();
+    g_runs.clear();
+}
+
+bool HostReady() {
+    return g_ready.load();
+}
+
+bool HostEnqueue(const std::string& run_id, const std::string& source, std::string& error) {
+    if (!g_ready.load()) {
+        error = "Exeki is still locating the Roblox Lua state.";
+        return false;
+    }
+    if (run_id.empty() || run_id.size() > 128) {
+        error = "The run identifier is invalid.";
+        return false;
+    }
+    if (source.size() > kMaxSource) {
+        error = "Script source is limited to 1 MiB.";
+        return false;
+    }
+
+    auto state = std::make_shared<RunState>();
+    state->id = run_id;
+    state->source = source;
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_queue.size() >= kMaxPending) {
+            error = "The executor queue is full.";
+            return false;
+        }
+        if (g_runs.find(run_id) != g_runs.end()) {
+            error = "That run identifier is already active.";
+            return false;
+        }
+        g_runs.emplace(run_id, state);
+        g_queue.push_back(std::move(state));
+    }
+    return true;
+}
+
+void HostCancel(const std::string& run_id) {
+    const std::shared_ptr<RunState> state = find_run(run_id);
+    if (state) state->cancelled.store(true);
+}
+
+}  // namespace exeki

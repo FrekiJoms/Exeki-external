@@ -1,0 +1,116 @@
+#pragma once
+
+#include <cstdint>
+
+namespace exeki {
+
+// Shared layout between the injector and the manually mapped payload. All
+// addresses are absolute addresses in the target process unless the field name
+// explicitly contains "rva". The structure must stay POD and pointer aligned.
+constexpr uint32_t kLaunchMagic = 0x4558454B;  // 'EXEK'
+constexpr uint32_t kLaunchVersion = 5;
+constexpr uint32_t kFlagWhitelist = 1u << 0;
+constexpr uint32_t kFlagEraseHeaders = 1u << 1;
+constexpr uint32_t kFlagStealthThreads = 1u << 2;
+
+enum class PayloadStatus : uint32_t {
+    Ok = 0,
+    TlsFailure = 1,
+    CrtFailure = 2,
+    MissingStart = 3,
+    ThreadFailure = 4,
+    PipeFailure = 5,
+    LuauFailure = 6,
+    BootstrapEntered = 7,
+    TlsReady = 8,
+    CrtDone = 9,
+    StartCalled = 10,
+    Running = 0xFFFFFFFE,
+    Pending = 0xFFFFFFFF,
+};
+
+struct LaunchArgs {
+    uint32_t magic = kLaunchMagic;
+    uint32_t version = kLaunchVersion;
+    uint32_t target_pid = 0;
+    uint32_t flags = 0;
+
+    char client_version[64] = {};
+    wchar_t pipe_name[260] = {};
+
+    // Absolute base of the RobloxPlayerBeta.exe image in the target process.
+    // Every offset below is an RVA into that image.
+    uint64_t target_base = 0;
+
+    uint64_t image_base = 0;
+    uint64_t image_size = 0;
+    uint64_t image_entry = 0;   // CRT entry point (absolute)
+    uint64_t start = 0;         // ExekiStart (absolute)
+    uint64_t bootstrap = 0;     // ExekiBootstrap (absolute)
+    uint64_t nt_continue = 0;   // ntdll!NtContinue (absolute)
+    uint64_t saved_context = 0; // CONTEXT copy used to restore the hijacked thread
+
+    uint64_t stub_base = 0;
+    uint32_t stub_size = 0;
+    uint32_t tls_index_rva = 0;
+    uint32_t tls_raw_start_rva = 0;
+    uint32_t tls_raw_end_rva = 0;
+    uint32_t tls_zero_fill = 0;
+    uint32_t tls_callbacks_rva = 0;
+    uint32_t pdata_rva = 0;
+    uint32_t pdata_size = 0;
+    uint32_t reserved = 0;
+
+    uint64_t status = 0; // DWORD written by ExekiStart, read by the injector
+    uint64_t rtl_add_function_table = 0;
+    uint64_t rtl_delete_function_table = 0;
+
+    // Runtime profile for the installed Roblox build. All values are RVAs into
+    // RobloxPlayerBeta.exe. The Rust host fills these from the selected
+    // profile; the payload refuses to run when they are clearly absent.
+    uint64_t offset_nilobject = 0;
+    uint64_t offset_dummynode = 0;
+    uint64_t offset_get_lua_state = 0;
+    uint64_t offset_opcode_table = 0;
+    uint64_t offset_whjs_vtable = 0;
+    uint64_t offset_task_scheduler = 0;
+    uint64_t offset_luau_execute = 0;
+    uint32_t offset_require_bypass = 0;
+    uint32_t offset_to_resume = 0;
+    uint32_t offset_job_script_context = 0;
+    uint32_t offset_jobs_begin = 0;
+    uint32_t offset_jobs_end = 0;
+    uint32_t reserved2 = 0;
+
+    // Optional Hyperion page whitelist. All offsets are resolved by the
+    // injector before the payload starts.
+    uint64_t whitelist_insert = 0; // internal std::unordered_set::insert
+    uint64_t whitelist_set = 0;    // internal set instance
+    uint64_t page_hash = 0;
+    uint64_t page_mask = 0xFFFFFFFFFFFFF000ull;
+    uint32_t page_shift = 12;
+    uint32_t reserved3 = 0;
+    uint64_t args_base = 0;
+    uint32_t args_size = 0;
+    uint32_t reserved4 = 0;
+
+    // Critical bootstrap imports resolved by the injector. This avoids relying
+    // on import-table resolution for the first calls inside the mapped image.
+    uint64_t fn_tls_alloc = 0;
+    uint64_t fn_tls_set_value = 0;
+    uint64_t fn_virtual_alloc = 0;
+};
+
+static_assert(sizeof(LaunchArgs) % 8 == 0, "LaunchArgs must stay pointer aligned");
+
+// Exported by exeki-payload.dll. Invoked on the hijacked, already-suspended
+// thread before the CRT exists. It prepares the image's TLS, registers unwind
+// data, calls the CRT entry point, and finally calls ExekiStart.
+extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base, LaunchArgs* args);
+
+// Exported by exeki-payload.dll. Runs after CRT initialization, starts the
+// named-pipe service, and returns. The injector resolves this export and
+// stores its absolute address in LaunchArgs::start.
+extern "C" __declspec(dllexport) int __stdcall ExekiStart(LaunchArgs* args);
+
+}  // namespace exeki

@@ -1,0 +1,215 @@
+#include <Windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include "exeki_launch.h"
+#include "json.h"
+#include "luau_host.h"
+#include "pipe.h"
+
+namespace {
+
+constexpr size_t kMaxFrame = 2 * 1024 * 1024 + 4096;
+constexpr int kProtocolVersion = 1;
+
+std::mutex g_status_mutex;
+std::string g_last_status;
+
+void remember_status(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_status_mutex);
+    g_last_status = text;
+}
+
+std::string current_status() {
+    std::lock_guard<std::mutex> lock(g_status_mutex);
+    return g_last_status;
+}
+
+bool write_event(const std::shared_ptr<exeki::Pipe>& pipe, const std::string& kind, const std::string& run_id,
+                 const std::string& text) {
+    if (!pipe) return false;
+    std::string line;
+    if (kind == "status") {
+        line = "{\"kind\":\"status\",\"status\":\"" + exeki::json::escape(text) + "\"}";
+    } else {
+        line = "{\"kind\":\"" + exeki::json::escape(kind) + "\",\"run_id\":\"" +
+               exeki::json::escape(run_id) + "\",\"text\":\"" + exeki::json::escape(text) + "\"}";
+    }
+    std::string error;
+    return pipe->write_line(line, error);
+}
+
+struct ServiceContext {
+    std::shared_ptr<exeki::Pipe> pipe;
+    exeki::LaunchArgs args;
+};
+
+void send_hello(const std::shared_ptr<exeki::Pipe>& pipe, const exeki::LaunchArgs& args) {
+    const bool ready = exeki::HostReady();
+    std::string status = ready ? "ready" : "initializing";
+    std::string detail;
+    {
+        std::lock_guard<std::mutex> lock(g_status_mutex);
+        detail = g_last_status;
+    }
+    if (!ready && detail.rfind("error:", 0) == 0) status = "error";
+    std::string line = "{\"kind\":\"hello\",\"protocol\":" + std::to_string(kProtocolVersion) +
+                       ",\"pid\":" + std::to_string(args.target_pid) +
+                       ",\"client\":\"" + exeki::json::escape(args.client_version) +
+                       "\",\"status\":\"" + exeki::json::escape(status) +
+                       "\",\"text\":\"" + exeki::json::escape(detail) + "\"}";
+    std::string error;
+    pipe->write_line(line, error);
+}
+
+void send_command_error(const std::shared_ptr<exeki::Pipe>& pipe, const std::string& run_id,
+                        const std::string& text) {
+    write_event(pipe, "error", run_id, text);
+    if (!run_id.empty()) write_event(pipe, "completed", run_id, "");
+}
+
+std::string field_string(const std::map<std::string, exeki::json::Value>& object, const char* key) {
+    const auto it = object.find(key);
+    return it == object.end() ? std::string() : it->second.string;
+}
+
+bool has_field(const std::map<std::string, exeki::json::Value>& object, const char* key) {
+    return object.find(key) != object.end();
+}
+
+// Returns true when the client asked to detach.
+bool handle_command(const std::shared_ptr<exeki::Pipe>& pipe, const std::string& line) {
+    std::map<std::string, exeki::json::Value> object;
+    std::string error;
+    if (!exeki::json::parse_object(line, object, error)) {
+        write_event(pipe, "error", "", "Malformed command: " + error);
+        return false;
+    }
+
+    const std::string command = field_string(object, "command");
+    if (command == "execute") {
+        const std::string run_id = field_string(object, "run_id");
+        if (run_id.empty() || run_id.size() > 128) {
+            send_command_error(pipe, "", "The run identifier is invalid.");
+            return false;
+        }
+        if (!has_field(object, "source")) {
+            send_command_error(pipe, run_id, "The execute command has no source.");
+            return false;
+        }
+        std::string enqueue_error;
+        if (!exeki::HostEnqueue(run_id, field_string(object, "source"), enqueue_error)) {
+            send_command_error(pipe, run_id, enqueue_error);
+        }
+        return false;
+    }
+
+    if (command == "cancel") {
+        const std::string run_id = field_string(object, "run_id");
+        if (run_id.empty()) {
+            send_command_error(pipe, "", "The cancel command has no run identifier.");
+            return false;
+        }
+        exeki::HostCancel(run_id);
+        return false;
+    }
+
+    if (command == "ping") {
+        uint64_t id = 0;
+        const auto it = object.find("id");
+        if (it != object.end() && it->second.is_number) id = it->second.number;
+        std::string ping_error;
+        pipe->write_line("{\"kind\":\"pong\",\"id\":" + std::to_string(id) + "}", ping_error);
+        return false;
+    }
+
+    if (command == "detach") {
+        write_event(pipe, "status", "", "detached");
+        return true;
+    }
+
+    write_event(pipe, "error", "", "Unknown executor command.");
+    return false;
+}
+
+void service_loop(ServiceContext context) {
+    const auto pipe = context.pipe;
+    const exeki::LaunchArgs& args = context.args;
+
+    std::string init_error;
+    if (!exeki::HostInitialize(args, pipe,
+                               [pipe](const std::string& kind, const std::string& run_id,
+                                      const std::string& text) {
+                                   if (kind == "status") {
+                                       remember_status(text);
+                                   }
+                                   write_event(pipe, kind, run_id, text);
+                               },
+                               init_error)) {
+        remember_status("error: " + init_error);
+    }
+
+    for (;;) {
+        std::string connect_error;
+        if (!pipe->connect(connect_error)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        send_hello(pipe, args);
+        for (;;) {
+            std::string line;
+            std::string read_error;
+            const int result = pipe->read_line(line, kMaxFrame, read_error);
+            if (result <= 0) break;
+            if (handle_command(pipe, line)) break;
+        }
+        pipe->disconnect();
+    }
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* args) {
+    if (!args || args->magic != exeki::kLaunchMagic || args->version != exeki::kLaunchVersion) {
+        return static_cast<int>(exeki::PayloadStatus::MissingStart);
+    }
+
+    std::wstring pipe_name = args->pipe_name;
+    if (pipe_name.empty()) {
+        pipe_name = L"\\\\.\\pipe\\exeki-" + std::to_wstring(args->target_pid);
+    }
+
+    try {
+        auto pipe = std::make_shared<exeki::Pipe>();
+        std::string error;
+        if (!pipe->create(pipe_name, error)) {
+            return static_cast<int>(exeki::PayloadStatus::PipeFailure);
+        }
+
+        ServiceContext context;
+        context.pipe = pipe;
+        context.args = *args;
+
+        std::thread([context = std::move(context)]() mutable {
+            service_loop(std::move(context));
+        }).detach();
+    } catch (...) {
+        return static_cast<int>(exeki::PayloadStatus::ThreadFailure);
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+    }
+    return TRUE;
+}
