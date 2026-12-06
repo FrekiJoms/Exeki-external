@@ -51,45 +51,10 @@ impl RunControl {
 #[tauri::command(rename_all = "camelCase")]
 pub fn run_script(source: String, app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     if source.len() > MAX_SOURCE { return Err("Script source is limited to 1 MiB.".into()); }
-    if crate::executor::has_active_session(state.inner()) {
-        return crate::executor::run_remote_script_impl(source, app, state.inner());
+    if !crate::executor::has_active_session(state.inner()) {
+        return Err("Roblox is not attached. Attach to a Roblox client first.".into());
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let request = serde_json::to_vec(&WorkerRequest { version: 1, kind: "run", run_id: &id, source: &source })
-        .map_err(|error| error.to_string())?;
-    if request.len() > MAX_SOURCE * 6 + 1024 { return Err("Encoded script request is too large.".into()); }
-    let worker = worker_path(&app)?;
-    let mut child = Command::new(worker)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|error| format!("Could not start local Luau worker: {error}"))?;
-    let job = Arc::new(JobHandle::for_child(&child, MAX_MEMORY)?);
-    let stdin = child.stdin.take().ok_or_else(|| "Worker input pipe is unavailable.".to_string())?;
-    let control = Arc::new(RunControl::Local {
-        child: Arc::new(Mutex::new(child)),
-        job: job.clone(),
-        stopped: Arc::new(AtomicBool::new(false)),
-    });
-    {
-        let mut runs = state.runs.lock().map_err(|_| "Run state is unavailable.".to_string())?;
-        if !runs.is_empty() {
-            return Err("Only one script can run at a time.".into());
-        }
-        runs.insert(id.clone(), control.clone());
-    }
-
-    let mut stdin = stdin;
-    if let Err(error) = stdin
-        .write_all(&request)
-        .and_then(|_| stdin.write_all(b"\n"))
-        .and_then(|_| stdin.flush())
-    {
-        let _ = job.terminate();
-        state.runs.lock().ok().map(|mut runs| runs.remove(&id));
-        return Err(format!("Could not send source to Luau worker: {error}"));
-    }
-    drop(stdin);
-    monitor_run(app, state.runs.clone(), id.clone(), control);
-    Ok(id)
+    crate::executor::run_remote_script_impl(source, app, state.inner())
 }
 
 #[tauri::command(rename_all = "camelCase")]

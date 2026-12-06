@@ -106,8 +106,13 @@ export default function App() {
     if (!desktop) return;
     let unlisten: UnlistenFn | undefined;
     listen<AttachStatus>("attach-status", ({ payload }) => {
+      if (payload.state === "detached" || payload.state === "disconnected") {
+        setAttachStatus(null);
+        setAttaching(false);
+        return;
+      }
       setAttachStatus(payload);
-      if (payload.state === "ready" || payload.state === "error" || payload.state === "detached" || payload.state === "disconnected") {
+      if (payload.state === "ready" || payload.state === "error") {
         setAttaching(false);
       }
     }).then((stop) => { unlisten = stop; });
@@ -246,15 +251,16 @@ export default function App() {
     if (!desktop) return;
     try {
       await invoke("detach_process");
-      setAttachStatus((current) => current ? { ...current, state: "detached", detail: "Detached." } : current);
-      addLine("system", "Detached from Roblox. The local sandbox is still available.");
+      setAttachStatus(null);
+      setAttaching(false);
+      addLine("system", "Detached from Roblox.");
     } catch (error) {
       setNotice(String(error));
     }
   }
 
   async function runActive() {
-    if (!desktop) { setNotice("Run scripts in the Windows desktop app to use the local or Roblox runtime."); return; }
+    if (!desktop) { setNotice("Run scripts in the Windows desktop app."); return; }
     if (running || !activeTab) return;
     setOutput([]);
     setActivePanel("console");
@@ -360,11 +366,11 @@ export default function App() {
   return <main className="window-shell">
     <header className="titlebar" data-tauri-drag-region onDoubleClick={() => { void appWindow?.toggleMaximize(); }}>
       <div className="brand"><span className="brand-mark"><Braces size={17} strokeWidth={2.4} /></span><span className="brand-name">exeki</span><span className="brand-divider" /><span className="brand-product">Luau studio</span></div>
-      <div className="title-center"><span className={desktop ? "environment-dot ready" : "environment-dot"} />{attachStatus?.state === "ready" ? "ROBLOX ATTACHED" : desktop ? "LOCAL SANDBOX" : "DESKTOP PREVIEW"}</div>
-      <div className="title-actions"><button className="icon-button title-help" aria-label="About Exeki External" onClick={() => setNotice("Exeki External runs Luau locally in an isolated sandbox. It does not connect to Roblox or other game clients.")}><CircleHelp size={16} /></button><div className="window-controls"><button className="window-control" aria-label="Minimize" onClick={() => { void appWindow?.minimize(); }} /><button className="window-control maximize" aria-label="Maximize or restore" onClick={() => { void appWindow?.toggleMaximize(); }} /><button className="window-control close" aria-label="Close" onClick={() => { void appWindow?.close(); }} /></div></div>
+      <div className="title-center"><span className={attachStatus?.state === "ready" ? "environment-dot ready" : "environment-dot"} />{attachStatus?.state === "ready" ? "ROBLOX ATTACHED" : desktop ? "NOT ATTACHED" : "DESKTOP PREVIEW"}</div>
+      <div className="title-actions"><button className="icon-button title-help" aria-label="About Exeki External" onClick={() => setNotice("Exeki External attaches to a running Roblox client from outside (no DLL/PE injection). Attach a RobloxPlayerBeta.exe process to run scripts.")}><CircleHelp size={16} /></button><div className="window-controls"><button className="window-control" aria-label="Minimize" onClick={() => { void appWindow?.minimize(); }} /><button className="window-control maximize" aria-label="Maximize or restore" onClick={() => { void appWindow?.toggleMaximize(); }} /><button className="window-control close" aria-label="Close" onClick={() => { if (appWindow) { void appWindow.destroy().catch(() => appWindow.close().catch(() => undefined)); } else { window.close(); } }} /></div></div>
     </header>
 
-    <div className="workspace-head"><div className="workspace-crumb"><Folder size={15} /><span>{workspace ? prettyPath(workspace) : "Untitled workspace"}</span><ChevronDown size={13} /></div><div className="head-actions"><span className={attachStatus?.state === "ready" ? "safe-pill attached" : "safe-pill"}><ShieldCheck size={13} /> {attachStatus?.state === "ready" ? `Roblox attached (${attachStatus.pid})` : attachStatus?.state === "attached" || attachStatus?.state === "initializing" ? "Attaching to Roblox..." : "Local sandbox"}</span><button className="subtle-button" onClick={() => { setShowAttach((value) => !value); void refreshProcesses(); }}>{attachStatus ? "Roblox session" : "Attach Roblox"}</button><span className="head-divider" /><button className="subtle-button" onClick={() => void openWorkspace()}><FolderOpen size={14} /> Open workspace</button><button className="head-icon" aria-label="New file" onClick={newTab}><FilePlus2 size={16} /></button></div></div>
+    <div className="workspace-head"><div className="workspace-crumb"><Folder size={15} /><span>{workspace ? prettyPath(workspace) : "Untitled workspace"}</span><ChevronDown size={13} /></div><div className="head-actions"><span className={attachStatus?.state === "ready" ? "safe-pill attached" : "safe-pill"}><ShieldCheck size={13} /> {attachStatus?.state === "ready" ? `Roblox attached (${attachStatus.pid})` : attachStatus?.state === "attached" || attachStatus?.state === "initializing" || attaching ? "Attaching to Roblox..." : "Not attached"}</span><button className="subtle-button" onClick={() => { setShowAttach((value) => !value); void refreshProcesses(); }}>{attachStatus ? "Roblox session" : "Attach Roblox"}</button><span className="head-divider" /><button className="subtle-button" onClick={() => void openWorkspace()}><FolderOpen size={14} /> Open workspace</button><button className="head-icon" aria-label="New file" onClick={newTab}><FilePlus2 size={16} /></button></div></div>
     {showAttach && <div className="attach-bar"><div className="attach-copy"><strong>Roblox client</strong><span>{attachStatus ? `${attachStatus.state}${attachStatus.detail ? " - " + attachStatus.detail : ""}` : "Select a running RobloxPlayerBeta.exe process. Exeki External attaches from outside (no DLL/PE injection), uses a version-specific profile, and may be unstable under Hyperion."}</span></div><div className="attach-controls"><select className="attach-select" value={selectedPid} onChange={(event) => setSelectedPid(Number(event.target.value))}><option value={0}>Select process...</option>{robloxProcesses.map((process) => <option key={process.pid} value={process.pid}>{process.pid} - {process.clientVersion || process.name}</option>)}</select><button className="subtle-button" onClick={() => void refreshProcesses()}>Refresh</button>{attachStatus ? <button className="subtle-button" onClick={() => void detachFromRoblox()}>Detach</button> : <button className="run-button attach-action" disabled={attaching} onClick={() => void attachToRoblox()}><span>{attaching ? "Attaching..." : "Attach External"}</span></button>}</div></div>}
 
     <div className="main-grid" data-explorer={explorerOpen} data-panel={outputOpen}>
@@ -403,7 +409,7 @@ export default function App() {
         <div className="output-content">
           {activePanel === "console" ? output.length ? <div className="console-lines">{output.map((line) => <div className={`console-line ${line.kind}`} key={line.id}><span className="console-time">{line.time}</span><span className="console-kind">{line.kind === "output" ? ">" : line.kind === "system" ? "*" : line.kind === "warning" ? "!" : line.kind.includes("error") ? "x" : "+"}</span><span className="console-text">{line.text}</span></div>)}</div> : <div className="console-empty"><div className="console-empty-icon"><Terminal size={18} /></div><span>Output from your runs will appear here.</span><span className="console-hint">Press <kbd>Ctrl</kbd> <b>+</b> <kbd>Enter</kbd> to run</span></div> : <div className="console-empty"><div className="console-empty-icon"><ShieldCheck size={18} /></div><span>{problemCount ? `${problemCount} runtime issue${problemCount === 1 ? "" : "s"} recorded.` : "No problems detected."}</span></div>}
         </div>
-        <div className="output-status"><span className="status-dot" />{attachStatus?.state === "ready" ? "Roblox executor" : "Local Luau VM"}<span className="output-status-right">{attachStatus?.state === "ready" || attachStatus?.state === "attached" || attachStatus?.state === "attaching" ? "External · no DLL · stop cooperative · 30s timeout" : "5s limit · 256 MB cap"}</span></div>
+        <div className="output-status"><span className="status-dot" />{attachStatus?.state === "ready" ? "Roblox external" : attachStatus ? "Attaching..." : "Not attached"}<span className="output-status-right">{attachStatus?.state === "ready" || attachStatus?.state === "attached" || attachStatus?.state === "attaching" ? "External · no DLL · stop cooperative · 30s timeout" : "Attach Roblox to run scripts"}</span></div>
       </section>}
     </div>
     {!explorerOpen && <button className="reopen-explorer" aria-label="Show explorer" onClick={() => setExplorerOpen(true)}><Folder size={15} /></button>}
