@@ -60,8 +60,7 @@ export const OutputPanel = memo(function OutputPanel({
       output
         .filter(
           (line) =>
-            typeof line.line === "number" &&
-            (line.kind.includes("error") || line.kind === "limit_exceeded" || line.kind === "warning"),
+            line.kind.includes("error") || line.kind === "limit_exceeded" || line.kind === "warning",
         )
         .map((line) => ({
           line,
@@ -335,8 +334,14 @@ export const OutputPanel = memo(function OutputPanel({
                 type="button"
                 className={`problem-row problem-${severity}`}
                 onClick={() => onRevealProblem(line)}
-                disabled={!line.tabId}
-                title={line.tabName ? `${line.tabName} — line ${line.line}` : `Line ${line.line}`}
+                disabled={!line.tabId || typeof line.line !== "number"}
+                title={
+                  typeof line.line === "number"
+                    ? line.tabName
+                      ? `${line.tabName} — line ${line.line}`
+                      : `Line ${line.line}`
+                    : line.tabName ?? "Runtime issue"
+                }
               >
                 {severity === "warning" ? (
                   <AlertTriangle size={14} aria-hidden="true" />
@@ -357,7 +362,7 @@ export const OutputPanel = memo(function OutputPanel({
               <ShieldCheck size={18} aria-hidden="true" />
             </span>
             <strong>No problems detected</strong>
-            <span>Compile and runtime errors from your runs will be listed here with their source line.</span>
+            <span>Compile errors, runtime errors, and warnings from your runs will be listed here.</span>
           </div>
         )}
       </div>

@@ -1,16 +1,19 @@
 import { memo, useEffect, useState } from "react";
-import { ChevronDown, Clock3, Folder, FolderOpen, Search, Save, Settings2 } from "lucide-react";
+import { ChevronDown, Clock3, Cpu, Folder, FolderOpen, Search, Save, Settings2 } from "lucide-react";
 import { baseName, prettyPath } from "../lib/format";
+import type { RuntimeMode } from "../lib/runtimeCopy";
 
 type WorkspaceBarProps = {
   workspace: string;
   recentWorkspaces: string[];
   activeName: string | null;
   activeDirty: boolean;
+  mode: RuntimeMode;
   onOpenWorkspace: () => void;
   onOpenRecentWorkspace: (path: string) => void;
   onOpenFile: () => void;
   onSave: () => void;
+  onOpenRuntime: () => void;
   onQuickOpen: () => void;
   onOpenSettings: () => void;
 };
@@ -20,10 +23,12 @@ export const WorkspaceBar = memo(function WorkspaceBar({
   recentWorkspaces,
   activeName,
   activeDirty,
+  mode,
   onOpenWorkspace,
   onOpenRecentWorkspace,
   onOpenFile,
   onSave,
+  onOpenRuntime,
   onQuickOpen,
   onOpenSettings,
 }: WorkspaceBarProps) {
@@ -126,6 +131,17 @@ export const WorkspaceBar = memo(function WorkspaceBar({
           <Save size={14} />
           <span className="bar-action-label">Save</span>
           {activeDirty ? <span className="unsaved-dot" aria-label="Unsaved changes" /> : null}
+        </button>
+        <button
+          type="button"
+          className={`bar-action ${mode === "ready" ? "bar-action-ready" : ""}`}
+          title={mode === "ready" ? "Manage Roblox session" : "Attach to a running Roblox client"}
+          onClick={onOpenRuntime}
+        >
+          <Cpu size={14} />
+          <span className="bar-action-label">
+            {mode === "ready" ? "Roblox session" : mode === "attaching" ? "Attaching…" : "Attach Roblox"}
+          </span>
         </button>
       </div>
 

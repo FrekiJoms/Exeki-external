@@ -27,6 +27,7 @@ type EditorPaneProps = {
   running: boolean;
   runLabel: string;
   canRun: boolean;
+  runDisabledReason?: string;
   settings: Settings;
   problems: OutputLine[];
   reveal: { tabId: string; line: number; nonce: number } | null;
@@ -61,6 +62,7 @@ export const EditorPane = memo(function EditorPane({
   running,
   runLabel,
   canRun,
+  runDisabledReason,
   settings,
   problems,
   reveal,
@@ -203,7 +205,7 @@ export const EditorPane = memo(function EditorPane({
   };
 
   const activeProblemCount = activeTab
-    ? problems.filter((problem) => problem.tabId === activeTab.id && typeof problem.line === "number").length
+    ? problems.filter((problem) => problem.tabId === activeTab.id).length
     : 0;
   const breadcrumb = activeTab
     ? activeTab.path
@@ -281,7 +283,13 @@ export const EditorPane = memo(function EditorPane({
             className={`run-button ${running ? "is-running" : ""}`}
             onClick={() => (running ? onStop() : onRun())}
             disabled={!running && !canRun}
-            title={running ? "Stop script (Shift+F5)" : canRun ? `${runLabel} (Ctrl+Enter)` : "Open a file to run"}
+            title={
+              running
+                ? "Stop script (Shift+F5)"
+                : canRun
+                  ? `${runLabel} (Ctrl+Enter)`
+                  : (runDisabledReason ?? "Open a file to run")
+            }
           >
             {running ? (
               <Square size={12} fill="currentColor" aria-hidden="true" />
@@ -458,24 +466,38 @@ const beforeMount: BeforeMount = (monaco) => {
       },
     });
     monaco.languages.registerCompletionItemProvider("luau", {
-      provideCompletionItems: () => ({
-        suggestions: [
-          ["print", "print(value)", "Write a value to the output panel."],
-          ["warn", "warn(message)", "Write a warning to the output panel."],
-          ["HttpGet", "HttpGet(url)", "Available only while attached to Roblox. Returns the response body."],
-          ["loadstring", "loadstring(source, chunkName)", "Compile a Luau chunk from a string."],
-          ["table", "table", "Standard table library."],
-          ["string", "string", "Standard string library."],
-          ["math", "math", "Standard math library."],
-          ["utf8", "utf8", "Standard UTF-8 library."],
-          ["bit32", "bit32", "Standard bit32 library."],
-        ].map(([label, insertText, documentation]) => ({
-          label,
-          insertText,
-          documentation,
-          kind: monaco.languages.CompletionItemKind.Function,
-        })),
-      }),
+      provideCompletionItems: (
+        model: MonacoEditor.ITextModel,
+        position: { lineNumber: number; column: number },
+      ) => {
+        const word = model.getWordUntilPosition(position);
+        const range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: word.startColumn,
+          endColumn: word.endColumn,
+        };
+        return {
+          suggestions: [
+            ["print", "print(value)", "Write a value to the output panel."],
+            ["warn", "warn(message)", "Write a warning to the output panel."],
+            ["task", "task", "Roblox task scheduling library (wait, defer, spawn, delay)."],
+            ["game", "game", "Roblox DataModel root instance."],
+            ["workspace", "workspace", "Roblox Workspace service."],
+            ["table", "table", "Standard table library."],
+            ["string", "string", "Standard string library."],
+            ["math", "math", "Standard math library."],
+            ["utf8", "utf8", "Standard UTF-8 library."],
+            ["bit32", "bit32", "Standard bit32 library."],
+          ].map(([label, insertText, documentation]) => ({
+            label,
+            insertText,
+            documentation,
+            range,
+            kind: monaco.languages.CompletionItemKind.Function,
+          })),
+        };
+      },
     });
   }
 

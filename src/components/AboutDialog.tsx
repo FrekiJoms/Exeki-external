@@ -43,25 +43,25 @@ export function AboutDialog({ open, onClose, onOpenSettings }: AboutDialogProps)
       </div>
 
       <p className="about-copy">
-        A dense Windows workspace for writing Luau, running it in an isolated local sandbox, and
-        optionally executing through an externally attached Roblox client.
+        A dense Windows Luau workspace for editing local scripts and executing them through an
+        external bridge attached to a matching Roblox client.
       </p>
 
       <div className="about-cards">
         <article className="info-card">
           <ShieldCheck size={16} aria-hidden="true" />
-          <h4>Local sandbox</h4>
+          <h4>Local workspace</h4>
           <p>
-            A fresh Luau VM in a separate worker. 5 second wall-clock limit, 256 MB job memory cap,
-            and no host filesystem, process, network, or game-client APIs.
+            Browse and edit .luau and .lua files locally with Monaco, multi-tab controls, quick
+            open, and local preference storage. No account, telemetry, or cloud sync.
           </p>
         </article>
         <article className="info-card">
           <Cpu size={16} aria-hidden="true" />
-          <h4>Roblox attach</h4>
+          <h4>External Roblox bridge</h4>
           <p>
-            An external injector manually maps a payload into the selected client without a
-            LoadLibrary loader entry. Stop is cooperative and execution is version-specific.
+            Attaches from outside via exeki-external-host.exe with no DLL/PE injection. Uses a
+            version-specific profile, cooperative stop, and a 30 second run timeout.
           </p>
         </article>
       </div>

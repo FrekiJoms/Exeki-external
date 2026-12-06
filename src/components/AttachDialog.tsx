@@ -12,6 +12,7 @@ type AttachDialogProps = {
   selectedPid: number;
   loading: boolean;
   error: string;
+  attachError?: string;
   attaching: boolean;
   onClose: () => void;
   onRefresh: () => void;
@@ -28,6 +29,7 @@ export function AttachDialog({
   selectedPid,
   loading,
   error,
+  attachError = "",
   attaching,
   onClose,
   onRefresh,
@@ -36,16 +38,21 @@ export function AttachDialog({
   onDetach,
 }: AttachDialogProps) {
   const ready = status?.state === "ready";
-  const failed = status?.state === "error";
-  const inProgress = attaching || status?.state === "attaching" || status?.state === "initializing";
-  const canAttach = desktop && Boolean(selectedPid) && !inProgress;
+  const inProgress =
+    attaching ||
+    status?.state === "attaching" ||
+    status?.state === "attached" ||
+    status?.state === "initializing";
+  const failed = !ready && !inProgress && (status?.state === "error" || Boolean(attachError));
+  const hasSession = Boolean(status) || inProgress;
+  const canAttach = desktop && Boolean(selectedPid) && !inProgress && !ready;
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Roblox session"
-      eyebrow="External attach"
+      eyebrow="External bridge"
       width={640}
       footer={
         <>
@@ -53,12 +60,13 @@ export function AttachDialog({
             Close
           </button>
           <span className="modal-foot-spacer" />
-          {ready ? (
+          {hasSession ? (
             <button type="button" className="btn btn-danger-quiet" onClick={onDetach}>
               <Unplug size={14} aria-hidden="true" />
-              Detach
+              {inProgress ? "Cancel & detach" : "Detach"}
             </button>
-          ) : (
+          ) : null}
+          {!ready ? (
             <button
               type="button"
               className="btn btn-primary"
@@ -66,10 +74,14 @@ export function AttachDialog({
               disabled={!canAttach}
               title={!selectedPid ? "Select a Roblox client first" : undefined}
             >
-              {inProgress ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Cpu size={14} aria-hidden="true" />}
-              {inProgress ? "Attaching…" : failed ? "Retry attach" : "Attach"}
+              {inProgress ? (
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <Cpu size={14} aria-hidden="true" />
+              )}
+              {inProgress ? "Attaching…" : failed ? "Retry attach" : "Attach External"}
             </button>
-          )}
+          ) : null}
         </>
       }
     >
@@ -94,7 +106,7 @@ export function AttachDialog({
               PID {status?.pid} · Client {status?.clientVersion || "unknown"}
             </span>
             <span className="attach-detail">
-              {status?.pipeName ? `Bridge ${status.pipeName}` : "External bridge connected"} · stop is cooperative
+              External bridge (no DLL/PE) · 30 s timeout · cooperative stop
             </span>
           </div>
         </div>
@@ -103,8 +115,8 @@ export function AttachDialog({
           <ShieldAlert size={15} aria-hidden="true" />
           <div>
             <strong>Attach failed</strong>
-            <span>{status?.detail || error || "The external bridge did not complete the attach."}</span>
-            <span className="banner-hint">Join a game, then retry. If the client changed, detach and try a new session.</span>
+            <span>{status?.detail || attachError || "The external bridge did not complete the attach."}</span>
+            <span className="banner-hint">Join a game, verify the client version matches the profile, then retry.</span>
           </div>
         </div>
       ) : inProgress ? (
@@ -112,12 +124,12 @@ export function AttachDialog({
           <Loader2 size={15} className="spin" aria-hidden="true" />
           <div>
             <strong>Connecting to the selected client</strong>
-            <span>{status?.detail || "Resolving the client's Luau state through the external bridge…"}</span>
+            <span>{status?.detail || "Resolving Roblox's ScriptContext and Luau state through the external bridge…"}</span>
           </div>
         </div>
       ) : null}
 
-      {error && !failed ? (
+      {error ? (
         <div className="status-banner status-error" role="alert">
           <AlertCircle size={15} aria-hidden="true" />
           <div>
@@ -148,7 +160,7 @@ export function AttachDialog({
           processes.map((process) => (
             <label
               key={process.pid}
-              className={`process-row ${selectedPid === process.pid ? "is-selected" : ""} ${ready ? "is-disabled" : ""}`}
+              className={`process-row ${selectedPid === process.pid ? "is-selected" : ""} ${ready || inProgress ? "is-disabled" : ""}`}
             >
               <input
                 type="radio"
@@ -190,12 +202,12 @@ export function AttachDialog({
       </div>
 
       <details className="settings-accordion attach-how">
-        <summary>How external attach works</summary>
+        <summary>How the external bridge works</summary>
         <ul>
-          <li>Exeki launches <code>exeki-injector.exe</code>, which manually maps <code>exeki-payload.dll</code> into the selected client without a LoadLibrary loader entry.</li>
-          <li>The payload connects back over a local named pipe (<code>\\.\pipe\exeki-&lt;pid&gt;</code>), locates the client's Luau state, and schedules execution on its task scheduler.</li>
-          <li>The local 5 second limit does not apply in attach mode. Stop is cooperative and scripts may continue briefly.</li>
-          <li>HttpGet is available only while attached. Detach stops new commands and leaves the mapped module idle.</li>
+          <li>Exeki launches <code>exeki-external-host.exe</code>, which attaches to <code>RobloxPlayerBeta.exe</code> from outside the process with no DLL/PE injection.</li>
+          <li>Luau source is compiled in the host using the bundled profile and loaded via Roblox's own <code>luau_load</code> / <code>lua_resume</code> VM calls.</li>
+          <li>Print, warning, and error events are observed externally through the wrapped <code>__EXEKI_STATE</code> table. Runs time out after 30 seconds.</li>
+          <li>Stop is cooperative at print/warn checkpoints. Tight silent loops may continue running inside Roblox; Detach terminates the bridge process.</li>
         </ul>
       </details>
     </Modal>

@@ -1,429 +1,1543 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Editor, { type OnMount } from "@monaco-editor/react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Terminal } from "lucide-react";
+
+import { AboutDialog } from "./components/AboutDialog";
+import { ActivityRail } from "./components/ActivityRail";
+import { AttachDialog } from "./components/AttachDialog";
+import { CommandPalette } from "./components/CommandPalette";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import { EMPTY_CURSOR, EditorPane } from "./components/EditorPane";
+import { Explorer } from "./components/Explorer";
+import { OutputPanel } from "./components/OutputPanel";
+import { ResizeHandle } from "./components/ResizeHandle";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { StatusBar, type RunTone } from "./components/StatusBar";
+import { TitleBar } from "./components/TitleBar";
+import { ToastHost } from "./components/ToastHost";
+import { WorkspaceBar } from "./components/WorkspaceBar";
 import {
-  Activity, AlertCircle, Braces, ChevronDown, ChevronRight, CircleHelp,
-  Clock3, Code2, FileCode2, FilePlus2, Folder, FolderOpen, PanelBottomClose,
-  PanelLeftClose, Play, Plus, Search, Settings2, ShieldCheck, Square, Terminal,
-  X,
-} from "lucide-react";
+  baseName,
+  clamp,
+  errorMessage,
+  formatDuration,
+  readStoredNumber,
+  relativeName,
+  timestamp,
+} from "./lib/format";
+import { runtimeCopy, runtimeMode } from "./lib/runtimeCopy";
+import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "./lib/settings";
+import type {
+  AttachStatus,
+  ClosedTab,
+  ConfirmState,
+  CursorInfo,
+  FileTab,
+  OutputLine,
+  PaletteItem,
+  PaletteMode,
+  RobloxProcess,
+  RuntimeEventPayload,
+  Settings,
+  Toast,
+  ToastAction,
+  ToastSeverity,
+  TreeEntry,
+} from "./types";
 
-type FileTab = { path: string; name: string; content: string; saved: string; dirty: boolean };
-type TreeEntry = { path: string; name: string; is_dir: boolean; depth: number };
-type RuntimeEvent = {
-  run_id: string;
-  kind: "output" | "warning" | "compile_error" | "runtime_error" | "completed" | "stopped" | "limit_exceeded";
-  text?: string;
-  line?: number;
-};
-type OutputLine = { id: number; kind: string; text: string; time: string };
+const EXPLORER_WIDTH_KEY = "exeki.ui.explorerWidth.v1";
+const OUTPUT_HEIGHT_KEY = "exeki.ui.outputHeight.v1";
+const DEFAULT_EXPLORER_WIDTH = 244;
+const DEFAULT_OUTPUT_HEIGHT = 216;
+const MAX_OUTPUT_LINES = 400;
 
-type RobloxProcess = { pid: number; name: string; path: string; clientVersion: string };
-type AttachStatus = { pid: number; clientVersion: string; pipeName: string; state: string; detail: string };
+const STARTER_SCRIPT = `-- Exeki External — Luau workspace
+-- Attach to a running Roblox client, then press Ctrl+Enter to run.
 
-const starter = `-- Welcome to Exeki External. Your code runs in a local Luau sandbox.\n\nlocal function greet(name: string): string\n    return "Hello, " .. name .. "!"\nend\n\nprint(greet("world"))\n\n-- Try a small loop\nfor step = 1, 3 do\n    print("step", step)\nend\n`;
-const prettyPath = (path?: string) => path ? path.replaceAll("\\", "/").split("/").slice(-2).join("/") : "No workspace";
-const timestamp = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+local function greet(name: string): string
+    return "Hello, " .. name .. "!"
+end
+
+print(greet("Exeki"))
+
+for step = 1, 3 do
+    print("step", step)
+end
+`;
+
+function createInitialTab(): FileTab {
+  return {
+    id: "untitled:starter",
+    path: null,
+    name: "starter.luau",
+    content: STARTER_SCRIPT,
+    saved: STARTER_SCRIPT,
+    dirty: false,
+  };
+}
+
+function extractLineNumber(text: string, explicit?: number): number | undefined {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
+  const match =
+    text.match(/(?:\[string[^\]]*\]|exeki|\.[lL]uau?):(\d+):/) ??
+    text.match(/\bline\s+(\d+)\b/i);
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function writeStoredNumber(key: string, value: number): void {
+  try {
+    window.localStorage.setItem(key, String(Math.round(value)));
+  } catch {
+    // Storage failures should never break layout interactions.
+  }
+}
 
 export default function App() {
   const desktop = isTauri();
+  const appWindow = useMemo(() => (desktop ? getCurrentWindow() : null), [desktop]);
+
+  const [settings, setSettings] = useState<Settings>(() => loadSettings());
   const [workspace, setWorkspace] = useState("");
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [files, setFiles] = useState<TreeEntry[]>([]);
-  const [tabs, setTabs] = useState<FileTab[]>([{ path: "untitled://starter.luau", name: "starter.luau", content: starter, saved: starter, dirty: false }]);
-  const [activePath, setActivePath] = useState("untitled://starter.luau");
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState("");
+
+  const [tabs, setTabs] = useState<FileTab[]>(() => [createInitialTab()]);
+  const [activeTabId, setActiveTabId] = useState<string>("untitled:starter");
+  const [closedTabs, setClosedTabs] = useState<ClosedTab[]>([]);
+  const [cursor, setCursor] = useState<CursorInfo>(EMPTY_CURSOR);
+  const [reveal, setReveal] = useState<{ tabId: string; line: number; nonce: number } | null>(null);
+
+  const [explorerOpen, setExplorerOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > 900 : true,
+  );
+  const [outputOpen, setOutputOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerHeight > 540 : true,
+  );
+  const [explorerWidth, setExplorerWidth] = useState(() =>
+    readStoredNumber(EXPLORER_WIDTH_KEY, DEFAULT_EXPLORER_WIDTH, 176, 440),
+  );
+  const [outputHeight, setOutputHeight] = useState(() =>
+    readStoredNumber(OUTPUT_HEIGHT_KEY, DEFAULT_OUTPUT_HEIGHT, 120, 520),
+  );
+  const [maximized, setMaximized] = useState(false);
+
   const [output, setOutput] = useState<OutputLine[]>([]);
+  const [trimmedCount, setTrimmedCount] = useState(0);
+  const [activeOutputView, setActiveOutputView] = useState<"console" | "problems">("console");
   const [running, setRunning] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
-  const [activePanel, setActivePanel] = useState<"console" | "problems">("console");
-  const [explorerOpen, setExplorerOpen] = useState(true);
-  const [outputOpen, setOutputOpen] = useState(true);
-  const [fontSize, setFontSize] = useState(14);
-  const [notice, setNotice] = useState("");
-  const [expanded, setExpanded] = useState(true);
+  const [runStatus, setRunStatus] = useState<{ label: string; tone: RunTone }>({
+    label: "Ready",
+    tone: "idle",
+  });
 
   const [attachStatus, setAttachStatus] = useState<AttachStatus | null>(null);
-  const [robloxProcesses, setRobloxProcesses] = useState<RobloxProcess[]>([]);
-  const [selectedPid, setSelectedPid] = useState<number>(0);
-  const [showAttach, setShowAttach] = useState(false);
   const [attaching, setAttaching] = useState(false);
-  const sequence = useRef(0);
+  const [attachError, setAttachError] = useState("");
+  const [robloxProcesses, setRobloxProcesses] = useState<RobloxProcess[]>([]);
+  const [processesLoading, setProcessesLoading] = useState(false);
+  const [processesError, setProcessesError] = useState("");
+  const [selectedPid, setSelectedPid] = useState(0);
+
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMode, setPaletteMode] = useState<PaletteMode>("commands");
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null,
+    [tabs, activeTabId],
+  );
+  const mode = runtimeMode(attachStatus, attaching, desktop);
+  const copy = runtimeCopy[mode];
+
+  const problems = useMemo(
+    () =>
+      output.filter(
+        (line) =>
+          line.kind.includes("error") || line.kind === "limit_exceeded" || line.kind === "warning",
+      ),
+    [output],
+  );
+  const errorCount = useMemo(
+    () => problems.filter((line) => line.kind !== "warning").length,
+    [problems],
+  );
+
+  const canRun = desktop && mode === "ready" && Boolean(activeTab);
+  const runDisabledReason = !desktop
+    ? "Available in the Windows desktop app"
+    : !activeTab
+      ? "Open a file to run"
+      : mode === "attaching"
+        ? "Waiting for the external bridge to finish attaching"
+        : "Attach to a Roblox client first";
+
+  const sequenceRef = useRef(0);
+  const toastIdRef = useRef(0);
+  const untitledCounterRef = useRef(1);
+  const revealNonceRef = useRef(0);
+  const preferencesLoadedRef = useRef(false);
+  const allowCloseRef = useRef(false);
   const activeRunRef = useRef<string | null>(null);
-  const pendingEvents = useRef<RuntimeEvent[]>([]);
-  const preferencesLoaded = useRef(false);
-  const appWindow = useMemo(() => desktop ? getCurrentWindow() : null, [desktop]);
-  const activeTab = tabs.find((tab) => tab.path === activePath) ?? tabs[0];
-  const outputCount = output.length;
-  const problemCount = output.filter((line) => line.kind.includes("error") || line.kind === "limit_exceeded").length;
+  const activeRunMetaRef = useRef<{ tabId: string; tabName: string; startedAt: number; hadError: boolean } | null>(
+    null,
+  );
+  const pendingEventsRef = useRef<RuntimeEventPayload[]>([]);
+  const lastAttachErrorRef = useRef("");
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const activePathRef = useRef(activePath);
-  activePathRef.current = activePath;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
-  const saveActiveRef = useRef<() => Promise<void>>(async () => {});
-  const runActiveRef = useRef<() => Promise<void>>(async () => {});
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const runIdRef = useRef(runId);
+  runIdRef.current = runId;
+  const closedTabsRef = useRef(closedTabs);
+  closedTabsRef.current = closedTabs;
 
-  const addLine = useCallback((kind: string, text: string) => {
-    setOutput((current) => {
-      const next = [...current, { id: ++sequence.current, kind, text, time: timestamp() }];
-      return next.length > 400 ? next.slice(-400) : next;
+  const dismissToast = useCallback((id: number) => {
+    setToasts((current) => current.filter((item) => item.id !== id));
+  }, []);
+
+  const notify = useCallback(
+    (message: string, severity: ToastSeverity = "info", action?: ToastAction) => {
+      setToasts((current) => {
+        const deduped = current.filter((item) => item.message !== message);
+        const next: Toast = { id: ++toastIdRef.current, message, severity, action };
+        return [...deduped, next].slice(-4);
+      });
+    },
+    [],
+  );
+
+  const addOutputLine = useCallback(
+    (
+      kind: string,
+      text: string,
+      meta?: { line?: number; runId?: string; tabId?: string; tabName?: string },
+    ) => {
+      const parsedLine = extractLineNumber(text, meta?.line);
+      const entry: OutputLine = {
+        id: ++sequenceRef.current,
+        kind,
+        text,
+        time: timestamp(),
+        line: parsedLine,
+        runId: meta?.runId,
+        tabId: meta?.tabId,
+        tabName: meta?.tabName,
+      };
+      setOutput((current) => {
+        const next = [...current, entry];
+        if (next.length > MAX_OUTPUT_LINES) {
+          const overflow = next.length - MAX_OUTPUT_LINES;
+          setTrimmedCount((count) => count + overflow);
+          return next.slice(-MAX_OUTPUT_LINES);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const updateSettings = useCallback((patch: Partial<Settings>) => {
+    setSettings((current) => {
+      const next = { ...current, ...patch };
+      saveSettings(next);
+      return next;
     });
   }, []);
 
-  const receiveRuntimeEvent = useCallback((payload: RuntimeEvent) => {
-    if (payload.run_id !== activeRunRef.current) {
-      if (!activeRunRef.current) pendingEvents.current = [...pendingEvents.current.slice(-63), payload];
+  const resetSettings = useCallback(() => {
+    setSettings(DEFAULT_SETTINGS);
+    saveSettings(DEFAULT_SETTINGS);
+    notify("Preferences reset to defaults.", "info");
+  }, [notify]);
+
+  useEffect(() => {
+    document.documentElement.dataset.density = settings.density;
+    document.documentElement.dataset.motion = settings.reducedMotion;
+  }, [settings.density, settings.reducedMotion]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    void invoke<{ fontSize: number; recentWorkspaces: string[] }>("get_preferences")
+      .then((prefs) => {
+        preferencesLoadedRef.current = true;
+        if (typeof prefs.fontSize === "number" && prefs.fontSize >= 11 && prefs.fontSize <= 22) {
+          setSettings((current) => {
+            if (current.fontSize === prefs.fontSize) return current;
+            const next = { ...current, fontSize: prefs.fontSize };
+            saveSettings(next);
+            return next;
+          });
+        }
+        setRecentWorkspaces(prefs.recentWorkspaces ?? []);
+      })
+      .catch(() => {
+        preferencesLoadedRef.current = true;
+      });
+  }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop || !preferencesLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void invoke("save_preferences", { fontSize: settings.fontSize }).catch(() => undefined);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [desktop, settings.fontSize]);
+
+  useEffect(() => {
+    if (!appWindow) return;
+    const prefix = activeTab ? `${activeTab.dirty ? "● " : ""}${activeTab.name} — ` : "";
+    void appWindow.setTitle(`${prefix}Exeki External`).catch(() => undefined);
+  }, [appWindow, activeTab?.name, activeTab?.dirty]);
+
+  useEffect(() => {
+    if (!appWindow) return;
+    let active = true;
+    const syncMaximized = () => {
+      void appWindow
+        .isMaximized()
+        .then((value) => {
+          if (active) setMaximized(value);
+        })
+        .catch(() => undefined);
+    };
+    syncMaximized();
+    let unlisten: UnlistenFn | undefined;
+    void appWindow
+      .onResized(() => {
+        syncMaximized();
+      })
+      .then((stop) => {
+        unlisten = stop;
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [appWindow]);
+
+  const requestWindowClose = useCallback(() => {
+    const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty);
+    if (!dirtyTabs.length) {
+      if (appWindow) {
+        allowCloseRef.current = true;
+        void appWindow.close().catch(() => undefined);
+      } else {
+        window.close();
+      }
       return;
     }
-    if (payload.kind === "completed" || payload.kind === "stopped" || payload.kind === "limit_exceeded") {
-      setRunning(false);
-      setRunId(null);
-      activeRunRef.current = null;
-    }
-    if (payload.text) addLine(payload.kind, payload.text);
-  }, [addLine]);
 
-  const refreshTree = useCallback(async (root: string) => {
-    if (!desktop || !root) return;
-    try { setFiles(await invoke<TreeEntry[]>("list_workspace_files")); }
-    catch (error) { setNotice(`Could not read workspace: ${String(error)}`); }
-  }, [desktop]);
+    const previewNames = dirtyTabs
+      .slice(0, 3)
+      .map((tab) => tab.name)
+      .join(", ");
+    const suffix = dirtyTabs.length > 3 ? ` and ${dirtyTabs.length - 3} more` : "";
+    setConfirmState({
+      title: "Close with unsaved changes?",
+      message: `You have unsaved edits in ${previewNames}${suffix}. Closing now will discard those changes.`,
+      confirmLabel: "Discard and close",
+      danger: true,
+      action: () => {
+        allowCloseRef.current = true;
+        if (appWindow) {
+          void appWindow.close().catch(() => undefined);
+        } else {
+          window.close();
+        }
+      },
+    });
+  }, [appWindow]);
+
+  useEffect(() => {
+    if (!appWindow) return;
+    let unlisten: UnlistenFn | undefined;
+    void appWindow
+      .onCloseRequested((event) => {
+        if (allowCloseRef.current) return;
+        const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty);
+        if (!dirtyTabs.length) return;
+        event.preventDefault();
+        requestWindowClose();
+      })
+      .then((stop) => {
+        unlisten = stop;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [appWindow, requestWindowClose]);
+
+  const receiveRuntimeEvent = useCallback(
+    (payload: RuntimeEventPayload) => {
+      if (payload.run_id !== activeRunRef.current) {
+        if (!activeRunRef.current) {
+          pendingEventsRef.current = [...pendingEventsRef.current.slice(-63), payload];
+        }
+        return;
+      }
+
+      const meta = activeRunMetaRef.current;
+      const isError =
+        payload.kind.includes("error") || payload.kind === "limit_exceeded";
+      if (isError && meta) {
+        meta.hadError = true;
+      }
+
+      if (payload.text) {
+        addOutputLine(payload.kind, payload.text, {
+          line: payload.line,
+          runId: payload.run_id,
+          tabId: meta?.tabId,
+          tabName: meta?.tabName,
+        });
+      }
+
+      if (
+        payload.kind === "completed" ||
+        payload.kind === "stopped" ||
+        payload.kind === "limit_exceeded"
+      ) {
+        const elapsed = meta ? performance.now() - meta.startedAt : 0;
+        const durationLabel = elapsed > 0 ? ` in ${formatDuration(elapsed)}` : "";
+        if (payload.kind === "stopped") {
+          setRunStatus({ label: "Stopped", tone: "warning" });
+        } else if (payload.kind === "limit_exceeded") {
+          setRunStatus({ label: "Timed out", tone: "error" });
+        } else if (meta?.hadError) {
+          setRunStatus({ label: `Finished with errors${durationLabel}`, tone: "error" });
+        } else {
+          setRunStatus({ label: `Finished${durationLabel}`, tone: "success" });
+        }
+        setRunning(false);
+        setRunId(null);
+        activeRunRef.current = null;
+        activeRunMetaRef.current = null;
+      }
+    },
+    [addOutputLine],
+  );
 
   useEffect(() => {
     if (!desktop) return;
     let unlisten: UnlistenFn | undefined;
-    listen<RuntimeEvent>("run-event", ({ payload }) => receiveRuntimeEvent(payload)).then((stop) => { unlisten = stop; });
-    return () => { unlisten?.(); };
+    void listen<RuntimeEventPayload>("run-event", ({ payload }) =>
+      receiveRuntimeEvent(payload),
+    ).then((stop) => {
+      unlisten = stop;
+    });
+    return () => {
+      unlisten?.();
+    };
   }, [desktop, receiveRuntimeEvent]);
 
   useEffect(() => {
     if (!desktop) return;
     let unlisten: UnlistenFn | undefined;
-    listen<AttachStatus>("attach-status", ({ payload }) => {
+    void listen<AttachStatus>("attach-status", ({ payload }) => {
       if (payload.state === "detached" || payload.state === "disconnected") {
         setAttachStatus(null);
         setAttaching(false);
-        if (payload.detail) {
-          addLine("warning", payload.detail);
-          setNotice(payload.detail);
+        if (activeRunRef.current) {
+          setRunning(false);
+          setRunId(null);
+          activeRunRef.current = null;
+          activeRunMetaRef.current = null;
+          setRunStatus({ label: "Bridge disconnected", tone: "warning" });
+        }
+        if (payload.detail && !lastAttachErrorRef.current) {
+          addOutputLine("system", payload.detail);
         }
         return;
       }
+
       setAttachStatus(payload);
-      if (payload.state === "ready" || payload.state === "error") {
+      if (payload.state === "ready") {
         setAttaching(false);
-        if (payload.state === "error" && payload.detail) {
-          addLine("runtime_error", payload.detail);
-          setNotice(payload.detail);
+        setAttachError("");
+        lastAttachErrorRef.current = "";
+        addOutputLine("system", payload.detail || `Attached to Roblox PID ${payload.pid}.`);
+        notify(`Attached to Roblox (PID ${payload.pid}).`, "success");
+      } else if (payload.state === "error") {
+        const message = payload.detail || "The external bridge failed to attach.";
+        setAttaching(false);
+        setAttachError(message);
+        lastAttachErrorRef.current = message;
+        addOutputLine("runtime_error", message);
+        notify(message, "error");
+      }
+    }).then((stop) => {
+      unlisten = stop;
+    });
+
+    void invoke<AttachStatus | null>("executor_status")
+      .then((status) => {
+        if (status && status.state !== "detached") {
+          setAttachStatus(status);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      unlisten?.();
+    };
+  }, [desktop, addOutputLine, notify]);
+
+  const refreshTree = useCallback(
+    async (root?: string) => {
+      const targetRoot = root ?? workspaceRef.current;
+      if (!desktop || !targetRoot) return;
+      setFilesLoading(true);
+      setFilesError("");
+      try {
+        const entries = await invoke<TreeEntry[]>("list_workspace_files");
+        setFiles(entries);
+      } catch (error) {
+        const msg = errorMessage(error);
+        setFilesError(msg);
+        notify(`Could not read workspace: ${msg}`, "error");
+      } finally {
+        setFilesLoading(false);
+      }
+    },
+    [desktop, notify],
+  );
+
+  const openWorkspace = useCallback(async () => {
+    if (!desktop) {
+      notify("Workspace selection is available in the Windows desktop app.", "info");
+      return;
+    }
+    try {
+      const selected = await invoke<string | null>("pick_workspace");
+      if (!selected) return;
+      setWorkspace(selected);
+      setRecentWorkspaces((current) =>
+        [selected, ...current.filter((item) => item !== selected)].slice(0, 8),
+      );
+      setExplorerOpen(true);
+      await refreshTree(selected);
+      notify(`Opened workspace ${baseName(selected)}.`, "success");
+    } catch (error) {
+      notify(`Could not open workspace: ${errorMessage(error)}`, "error");
+    }
+  }, [desktop, notify, refreshTree]);
+
+  const openRecentWorkspace = useCallback(
+    async (path: string) => {
+      if (!desktop) return;
+      try {
+        const selected = await invoke<string>("open_recent_workspace", { root: path });
+        setWorkspace(selected);
+        setRecentWorkspaces((current) =>
+          [selected, ...current.filter((item) => item !== selected)].slice(0, 8),
+        );
+        setExplorerOpen(true);
+        await refreshTree(selected);
+        notify(`Opened workspace ${baseName(selected)}.`, "success");
+      } catch (error) {
+        notify(`Could not reopen workspace: ${errorMessage(error)}`, "error");
+      }
+    },
+    [desktop, notify, refreshTree],
+  );
+
+  const openFile = useCallback(
+    async (path?: string) => {
+      let selected = path;
+      if (!selected) {
+        if (!desktop) {
+          notify("File dialogs are available in the Windows desktop app.", "info");
+          return;
+        }
+        if (!workspaceRef.current) {
+          notify("Open a workspace before choosing a file.", "warning", {
+            label: "Open workspace",
+            run: () => void openWorkspace(),
+          });
+          return;
+        }
+        try {
+          const picked = await invoke<string | null>("pick_text_file");
+          if (!picked) return;
+          selected = picked;
+        } catch (error) {
+          notify(`Could not pick file: ${errorMessage(error)}`, "error");
+          return;
         }
       }
-    }).then((stop) => { unlisten = stop; });
-    void invoke<AttachStatus | null>("executor_status").then((status) => { if (status) setAttachStatus(status); }).catch(() => undefined);
-    return () => { unlisten?.(); };
-  }, [desktop, addLine]);
 
-  useEffect(() => {
-    if (!desktop) return;
-    void invoke<{ fontSize: number; recentWorkspaces: string[] }>("get_preferences").then((preferences) => {
-      preferencesLoaded.current = true;
-      setFontSize(preferences.fontSize);
-      setRecentWorkspaces(preferences.recentWorkspaces);
-    }).catch(() => { preferencesLoaded.current = true; });
-  }, [desktop]);
+      const existing = tabsRef.current.find((tab) => tab.path === selected);
+      if (existing) {
+        setActiveTabId(existing.id);
+        return;
+      }
 
-  useEffect(() => {
-    if (!desktop || !preferencesLoaded.current) return;
-    const timer = window.setTimeout(() => { void invoke("save_preferences", { fontSize }).catch(() => undefined); }, 250);
-    return () => window.clearTimeout(timer);
-  }, [desktop, fontSize]);
+      try {
+        const content = await invoke<string>("read_text_file", { path: selected });
+        const tab: FileTab = {
+          id: `file:${selected}`,
+          path: selected,
+          name: baseName(selected) || "script.luau",
+          content,
+          saved: content,
+          dirty: false,
+        };
+        setTabs((current) => [...current, tab]);
+        setActiveTabId(tab.id);
+      } catch (error) {
+        notify(`Could not open file: ${errorMessage(error)}`, "error");
+      }
+    },
+    [desktop, notify, openWorkspace],
+  );
 
-  useEffect(() => {
-    if (!appWindow) return;
-    let unlisten: UnlistenFn | undefined;
-    void appWindow.onCloseRequested((event) => {
-      if (tabs.some((tab) => tab.dirty) && !window.confirm("You have unsaved changes. Close Exeki External and discard them?")) event.preventDefault();
-    }).then((stop) => { unlisten = stop; });
-    return () => { unlisten?.(); };
-  }, [appWindow, tabs]);
+  const saveTab = useCallback(
+    async (tab: FileTab | null, forceSaveAs = false): Promise<boolean> => {
+      if (!tab) return false;
+      if (!desktop) {
+        notify("Saving files is available in the Windows desktop app.", "info");
+        return false;
+      }
+      let targetPath = tab.path;
+      if (!targetPath || forceSaveAs) {
+        if (!workspaceRef.current) {
+          notify("Open a workspace before saving a file.", "warning", {
+            label: "Open workspace",
+            run: () => void openWorkspace(),
+          });
+          return false;
+        }
+        try {
+          const chosen = await invoke<string | null>("pick_save_path");
+          if (!chosen) return false;
+          targetPath = chosen;
+        } catch (error) {
+          notify(`Could not choose save path: ${errorMessage(error)}`, "error");
+          return false;
+        }
+      }
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.key.toLowerCase() === "s") { event.preventDefault(); void saveActiveRef.current(); }
-      if (event.ctrlKey && event.key === "Enter") { event.preventDefault(); void runActiveRef.current(); }
-      if (event.shiftKey && event.key === "F5") { event.preventDefault(); void stopRun(); }
+      try {
+        await invoke("write_text_file", { path: targetPath, content: tab.content });
+        const savedName = baseName(targetPath) || tab.name;
+        setTabs((current) =>
+          current.map((item) =>
+            item.id === tab.id
+              ? {
+                  ...item,
+                  path: targetPath,
+                  name: savedName,
+                  saved: item.content,
+                  dirty: false,
+                }
+              : item,
+          ),
+        );
+        notify(`Saved ${savedName}.`, "success");
+        if (workspaceRef.current) void refreshTree(workspaceRef.current);
+        return true;
+      } catch (error) {
+        notify(`Could not save file: ${errorMessage(error)}`, "error");
+        return false;
+      }
+    },
+    [desktop, notify, openWorkspace, refreshTree],
+  );
+
+  const saveActive = useCallback(() => saveTab(activeTabRef.current, false), [saveTab]);
+  const saveActiveAs = useCallback(() => saveTab(activeTabRef.current, true), [saveTab]);
+
+  const newTab = useCallback(() => {
+    const num = untitledCounterRef.current++;
+    const id = `untitled:${crypto.randomUUID()}`;
+    const tab: FileTab = {
+      id,
+      path: null,
+      name: `untitled-${num}.luau`,
+      content: "",
+      saved: "",
+      dirty: false,
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
+    setTabs((current) => [...current, tab]);
+    setActiveTabId(id);
+  }, []);
 
-  const updateActive = (content: string) => setTabs((current) => current.map((tab) => tab.path === activePath ? { ...tab, content, dirty: content !== tab.saved } : tab));
-  const confirmClose = (tab: FileTab) => !tab.dirty || window.confirm(`Discard unsaved changes in ${tab.name}?`);
+  const performCloseTabs = useCallback((idsToClose: string[]) => {
+    const idSet = new Set(idsToClose);
+    const currentTabs = tabsRef.current;
+    const removed = currentTabs.filter((tab) => idSet.has(tab.id));
+    if (!removed.length) return;
 
-  async function openWorkspace() {
-    if (!desktop) { setNotice("Workspace selection is available in the Windows desktop app."); return; }
-    const selected = await invoke<string | null>("pick_workspace");
-    if (!selected) return;
-    setWorkspace(selected);
-    setRecentWorkspaces((current) => [selected, ...current.filter((path) => path !== selected)].slice(0, 8));
-    setNotice("");
-    await refreshTree(selected);
-  }
+    setClosedTabs((stack) =>
+      [...stack, ...removed.map((tab) => ({ tab, content: tab.content }))].slice(-15),
+    );
+    const remaining = currentTabs.filter((tab) => !idSet.has(tab.id));
+    setTabs(remaining);
 
-  async function openRecentWorkspace(path: string) {
-    if (!desktop) return;
-    try {
-      const selected = await invoke<string>("open_recent_workspace", { root: path });
-      setWorkspace(selected);
-      await refreshTree(selected);
-      setNotice("");
-    } catch (error) { setNotice(`Could not reopen workspace: ${String(error)}`); }
-  }
-
-  async function openFile(path?: string) {
-    let selected = path;
-    if (!selected) {
-      if (!desktop) { setNotice("File dialogs are available in the Windows desktop app."); return; }
-      if (!workspace) { setNotice("Open a workspace before choosing a file."); return; }
-      const result = await invoke<string | null>("pick_text_file");
-      if (!result) return;
-      selected = result;
+    const currentActive = activeTabRef.current?.id;
+    if (currentActive && idSet.has(currentActive)) {
+      const closedIndex = currentTabs.findIndex((tab) => tab.id === currentActive);
+      const fallback = remaining[Math.min(closedIndex, remaining.length - 1)] ?? null;
+      setActiveTabId(fallback?.id ?? "");
+      if (!fallback) setCursor(EMPTY_CURSOR);
     }
-    if (tabs.some((tab) => tab.path === selected)) { setActivePath(selected); return; }
-    try {
-      const content = await invoke<string>("read_text_file", { path: selected });
-      const name = selected.replaceAll("\\", "/").split("/").pop() ?? "script.luau";
-      setTabs((current) => [...current, { path: selected!, name, content, saved: content, dirty: false }]);
-      setActivePath(selected);
-      setNotice("");
-    } catch (error) { setNotice(`Could not open file: ${String(error)}`); }
-  }
+  }, []);
 
-  async function saveActive() {
-    if (!activeTab) return;
-    let path = activeTab.path;
-    if (path.startsWith("untitled://")) {
-      if (!desktop) { setNotice("Save is available in the Windows desktop app."); return; }
-      if (!workspace) { setNotice("Open a workspace before saving a file."); return; }
-      const chosen = await invoke<string | null>("pick_save_path");
-      if (!chosen) return;
-      path = chosen;
+  const closeTab = useCallback(
+    (id: string) => {
+      const tab = tabsRef.current.find((item) => item.id === id);
+      if (!tab) return;
+      if (!tab.dirty) {
+        performCloseTabs([id]);
+        return;
+      }
+      setConfirmState({
+        title: `Close ${tab.name}?`,
+        message: "This file has unsaved changes. Save before closing, or discard your edits.",
+        confirmLabel: "Discard changes",
+        danger: true,
+        altLabel: desktop ? "Save & close" : undefined,
+        altAction: desktop
+          ? () => {
+              void saveTab(tab, false).then((saved) => {
+                if (saved) performCloseTabs([id]);
+              });
+            }
+          : undefined,
+        action: () => performCloseTabs([id]),
+      });
+    },
+    [desktop, performCloseTabs, saveTab],
+  );
+
+  const closeMultipleTabs = useCallback(
+    (targets: FileTab[], heading: string) => {
+      if (!targets.length) return;
+      const dirty = targets.filter((tab) => tab.dirty);
+      const ids = targets.map((tab) => tab.id);
+      if (!dirty.length) {
+        performCloseTabs(ids);
+        return;
+      }
+      setConfirmState({
+        title: heading,
+        message: `${dirty.length} tab${dirty.length === 1 ? "" : "s"} ha${dirty.length === 1 ? "s" : "ve"} unsaved changes. Closing will discard those edits.`,
+        confirmLabel: "Discard and close",
+        danger: true,
+        action: () => performCloseTabs(ids),
+      });
+    },
+    [performCloseTabs],
+  );
+
+  const closeOthers = useCallback(
+    (keepId: string) => {
+      const targets = tabsRef.current.filter((tab) => tab.id !== keepId);
+      closeMultipleTabs(targets, "Close other tabs?");
+    },
+    [closeMultipleTabs],
+  );
+
+  const closeRight = useCallback(
+    (anchorId: string) => {
+      const index = tabsRef.current.findIndex((tab) => tab.id === anchorId);
+      if (index < 0) return;
+      const targets = tabsRef.current.slice(index + 1);
+      closeMultipleTabs(targets, "Close tabs to the right?");
+    },
+    [closeMultipleTabs],
+  );
+
+  const reopenClosedTab = useCallback(() => {
+    const stack = closedTabsRef.current;
+    const latest = stack.at(-1);
+    if (!latest) return;
+    setClosedTabs((current) => current.slice(0, -1));
+    const existing = tabsRef.current.find(
+      (tab) => tab.id === latest.tab.id || (latest.tab.path && tab.path === latest.tab.path),
+    );
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
     }
-    if (!desktop) { setNotice("Save is available in the Windows desktop app."); return; }
-    try {
-      await invoke("write_text_file", { path, content: activeTab.content });
-      const nextPath = path;
-      setTabs((current) => current.map((tab) => tab.path === activeTab.path ? { ...tab, path: nextPath, name: nextPath.replaceAll("\\", "/").split("/").pop() ?? tab.name, saved: tab.content, dirty: false } : tab));
-      setActivePath(nextPath);
-      addLine("system", `Saved ${nextPath}`);
-      if (workspace) await refreshTree(workspace);
-      setNotice("");
-    } catch (error) { setNotice(`Could not save file: ${String(error)}`); }
-  }
+    const restored: FileTab = {
+      ...latest.tab,
+      content: latest.content,
+      dirty: latest.content !== latest.tab.saved,
+    };
+    setTabs((current) => [...current, restored]);
+    setActiveTabId(restored.id);
+  }, []);
 
-  async function refreshProcesses() {
-    if (!desktop) { setNotice("Roblox attachment is available in the Windows desktop app."); return; }
+  const handleEditorChange = useCallback((id: string, value: string) => {
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === id ? { ...tab, content: value, dirty: value !== tab.saved } : tab,
+      ),
+    );
+  }, []);
+
+  const refreshProcesses = useCallback(async () => {
+    if (!desktop) {
+      setProcessesError("");
+      setRobloxProcesses([]);
+      return;
+    }
+    setProcessesLoading(true);
+    setProcessesError("");
     try {
       const items = await invoke<RobloxProcess[]>("list_roblox_processes");
       setRobloxProcesses(items);
-      if (!selectedPid && items[0]) setSelectedPid(items[0].pid);
-      if (selectedPid && !items.some((item) => item.pid === selectedPid)) setSelectedPid(items[0]?.pid ?? 0);
-      if (!items.length) setNotice("No RobloxPlayerBeta.exe process was found. Start Roblox first.");
+      setSelectedPid((current) => {
+        if (current && items.some((item) => item.pid === current)) return current;
+        return items[0]?.pid ?? 0;
+      });
     } catch (error) {
-      setNotice(String(error));
+      setProcessesError(errorMessage(error));
+    } finally {
+      setProcessesLoading(false);
     }
-  }
+  }, [desktop]);
 
-  async function attachToRoblox() {
-    if (!desktop) { setNotice("Roblox attachment is available in the Windows desktop app."); return; }
-    if (!selectedPid) { await refreshProcesses(); setNotice("Select a Roblox process first."); return; }
+  const openAttachDialog = useCallback(() => {
+    setAttachOpen(true);
+    void refreshProcesses();
+  }, [refreshProcesses]);
+
+  const attachToRoblox = useCallback(async () => {
+    if (!desktop) {
+      notify("Roblox attachment is available in the Windows desktop app.", "info");
+      return;
+    }
+    if (!selectedPid) {
+      await refreshProcesses();
+      notify("Select a running Roblox process first.", "warning");
+      return;
+    }
     setAttaching(true);
+    setAttachError("");
+    lastAttachErrorRef.current = "";
     try {
+      if (attachStatus && attachStatus.state !== "ready") {
+        await invoke("detach_process").catch(() => undefined);
+      }
       const status = await invoke<AttachStatus>("attach_process", { pid: selectedPid });
       setAttachStatus(status);
-      addLine("system", `Attaching to Roblox PID ${status.pid} (${status.clientVersion})...`);
-      setShowAttach(false);
+      addOutputLine(
+        "system",
+        `Attaching external bridge to Roblox PID ${status.pid} (${status.clientVersion})…`,
+      );
     } catch (error) {
+      const message = errorMessage(error);
       setAttaching(false);
-      addLine("runtime_error", String(error));
-      setNotice(String(error));
+      setAttachError(message);
+      lastAttachErrorRef.current = message;
+      addOutputLine("runtime_error", message);
+      notify(message, "error");
     }
-  }
+  }, [desktop, selectedPid, attachStatus, refreshProcesses, addOutputLine, notify]);
 
-  async function detachFromRoblox() {
+  const detachFromRoblox = useCallback(async () => {
     if (!desktop) return;
     try {
+      lastAttachErrorRef.current = "";
       await invoke("detach_process");
       setAttachStatus(null);
       setAttaching(false);
-      addLine("system", "Detached from Roblox.");
+      setAttachError("");
+      if (activeRunRef.current) {
+        setRunning(false);
+        setRunId(null);
+        activeRunRef.current = null;
+        activeRunMetaRef.current = null;
+        setRunStatus({ label: "Detached", tone: "idle" });
+      }
+      addOutputLine("system", "Detached from Roblox.");
+      notify("Detached from Roblox.", "info");
     } catch (error) {
-      setNotice(String(error));
+      notify(errorMessage(error), "error");
     }
-  }
+  }, [desktop, addOutputLine, notify]);
 
-  async function runActive() {
-    if (!desktop) { setNotice("Run scripts in the Windows desktop app."); return; }
-    if (running || !activeTab) return;
-    setOutput([]);
-    setActivePanel("console");
+  const runActive = useCallback(async () => {
+    const tab = activeTabRef.current;
+    if (!desktop) {
+      notify("Run scripts in the Windows desktop app.", "info");
+      return;
+    }
+    if (runningRef.current) return;
+    if (!tab) {
+      notify("Open or create a Luau file first.", "warning");
+      return;
+    }
+    if (attachStatus?.state !== "ready") {
+      notify("Roblox is not attached. Attach a client before running scripts.", "warning", {
+        label: "Attach Roblox",
+        run: openAttachDialog,
+      });
+      return;
+    }
+
+    if (settings.clearOnRun) {
+      setOutput([]);
+      setTrimmedCount(0);
+    }
+    setActiveOutputView("console");
     setOutputOpen(true);
-    const source = activeTab.content;
     setRunning(true);
+    setRunStatus({ label: `Running ${tab.name}…`, tone: "running" });
     activeRunRef.current = null;
-    pendingEvents.current = [];
-    addLine("system", attachStatus?.state === "ready" ? "Sending script to the attached Roblox client..." : "Starting a fresh Luau sandbox...");
+    activeRunMetaRef.current = {
+      tabId: tab.id,
+      tabName: tab.name,
+      startedAt: performance.now(),
+      hadError: false,
+    };
+    pendingEventsRef.current = [];
+    addOutputLine("system", `Running ${tab.name} in Roblox (PID ${attachStatus.pid})…`, {
+      tabId: tab.id,
+      tabName: tab.name,
+    });
+
     try {
-      const id = await invoke<string>("run_script", { source });
+      const id = await invoke<string>("run_script", { source: tab.content });
       activeRunRef.current = id;
       setRunId(id);
-      const earlyEvents = pendingEvents.current;
-      pendingEvents.current = [];
-      earlyEvents.filter((event) => event.run_id === id).forEach(receiveRuntimeEvent);
+      const early = pendingEventsRef.current;
+      pendingEventsRef.current = [];
+      early.filter((event) => event.run_id === id).forEach(receiveRuntimeEvent);
     } catch (error) {
+      const message = errorMessage(error);
       setRunning(false);
       setRunId(null);
       activeRunRef.current = null;
-      addLine("runtime_error", String(error));
+      activeRunMetaRef.current = null;
+      setRunStatus({ label: "Run failed", tone: "error" });
+      addOutputLine("runtime_error", message, { tabId: tab.id, tabName: tab.name });
+      notify(message, "error");
     }
-  }
+  }, [
+    desktop,
+    attachStatus,
+    settings.clearOnRun,
+    addOutputLine,
+    receiveRuntimeEvent,
+    notify,
+    openAttachDialog,
+  ]);
 
-  async function stopRun() {
-    if (!desktop || !runId) return;
-    try { await invoke("stop_run", { runId }); }
-    catch (error) { addLine("runtime_error", `Could not stop run: ${String(error)}`); }
-  }
-
-  saveActiveRef.current = saveActive;
-  runActiveRef.current = runActive;
-
-  function newTab() {
-    const path = `untitled://${crypto.randomUUID()}.luau`;
-    const tab = { path, name: "untitled.luau", content: "", saved: "", dirty: false };
-    setTabs((current) => [...current, tab]); setActivePath(path);
-  }
-
-  function closeTab(path: string) {
-    const tab = tabs.find((item) => item.path === path);
-    if (!tab || !confirmClose(tab)) return;
-    const remaining = tabs.filter((item) => item.path !== path);
-    setTabs(remaining);
-    if (activePath === path) setActivePath(remaining.at(-1)?.path ?? "");
-  }
-
-  const monacoOptions = useMemo(() => ({
-    fontSize, fontFamily: '"Cascadia Code", "JetBrains Mono", Consolas, monospace',
-    lineHeight: 23, minimap: { enabled: false }, scrollBeyondLastLine: false,
-    padding: { top: 23, bottom: 22 }, roundedSelection: false, smoothScrolling: true,
-    cursorBlinking: "smooth" as const, cursorSmoothCaretAnimation: "on" as const,
-    renderLineHighlight: "gutter" as const, bracketPairColorization: { enabled: true },
-    guides: { indentation: true, bracketPairs: true }, automaticLayout: true,
-    wordWrap: "off" as const, tabSize: 4, insertSpaces: true,
-    suggest: { showWords: false }, quickSuggestions: true,
-  }), [fontSize]);
-
-  const onEditorMount: OnMount = (editor, monaco) => {
-    if (!monaco.languages.getLanguages().some((language: { id: string }) => language.id === "luau")) {
-      monaco.languages.register({ id: "luau", extensions: [".luau"], aliases: ["Luau"] });
-      monaco.languages.setLanguageConfiguration("luau", {
-        comments: { lineComment: "--", blockComment: ["--[[", "]]" ] },
-        brackets: [["{", "}"], ["[", "]"], ["(", ")"]],
-        autoClosingPairs: [{ open: "{", close: "}" }, { open: "[", close: "]" }, { open: "(", close: ")" }, { open: "\"", close: "\"" }, { open: "'", close: "'" }],
-      });
-      monaco.languages.setMonarchTokensProvider("luau", {
-        defaultToken: "", tokenPostfix: ".luau",
-        keywords: ["and", "break", "continue", "do", "else", "elseif", "end", "export", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "type", "typeof", "until", "while"],
-        tokenizer: { root: [
-          [/--.*$/, "comment"],
-          [/"[^"]*"/, "string"],
-          [/[0-9]+(\\.[0-9]+)?/, "number"],
-          [/[A-Za-z_][A-Za-z0-9_]*/, { cases: { "@keywords": "keyword", "@default": "identifier" } }],
-          [/[{}()[\\]]/, "@brackets"], [/[=><!~?:&|+*/%^-]+/, "operator"],
-        ] },
-      });
-      monaco.languages.registerCompletionItemProvider("luau", {
-        provideCompletionItems: () => ({ suggestions: [
-          ["print", "print(value)", "Write a value to the local output panel."],
-          ["warn", "warn(message)", "Write a warning to the local output panel."],
-          ["table", "table", "Standard table library."], ["string", "string", "Standard string library."],
-          ["math", "math", "Standard math library."], ["utf8", "utf8", "Standard UTF-8 library."],
-          ["bit32", "bit32", "Standard bit32 library."],
-        ].map(([label, insertText, documentation]) => ({ label, insertText, documentation, kind: monaco.languages.CompletionItemKind.Function })) }),
-      });
+  const stopRun = useCallback(async () => {
+    if (!desktop || !runIdRef.current) return;
+    try {
+      setRunStatus({ label: "Stopping…", tone: "warning" });
+      await invoke("stop_run", { runId: runIdRef.current });
+    } catch (error) {
+      const message = `Could not stop run: ${errorMessage(error)}`;
+      addOutputLine("runtime_error", message);
+      notify(message, "error");
     }
-    monaco.editor.defineTheme("exeki-night", {
-      base: "vs-dark", inherit: true, rules: [
-        { token: "keyword", foreground: "aebcff", fontStyle: "bold" },
-        { token: "string", foreground: "c9d89b" },
-        { token: "number", foreground: "e5b77e" },
-        { token: "comment", foreground: "737d8d", fontStyle: "italic" },
-        { token: "type.identifier", foreground: "80c6cf" },
-      ],
-      colors: { "editor.background": "#10141b", "editor.foreground": "#dce2eb", "editorLineNumber.foreground": "#48515f", "editorLineNumber.activeForeground": "#94a1b3", "editorCursor.foreground": "#8bd3d2", "editor.selectionBackground": "#29404a", "editor.lineHighlightBackground": "#171e27", "editorIndentGuide.background1": "#202833", "editorIndentGuide.activeBackground1": "#34424c", "editorBracketHighlight.foreground1": "#8bd3d2", "editorBracketHighlight.foreground2": "#b8a7e5", "editorBracketHighlight.foreground3": "#d5bb86" },
+  }, [desktop, addOutputLine, notify]);
+
+  const clearConsole = useCallback(() => {
+    const previousOutput = output;
+    const previousTrimmed = trimmedCount;
+    if (!previousOutput.length) return;
+    setOutput([]);
+    setTrimmedCount(0);
+    notify("Console cleared.", "info", {
+      label: "Undo",
+      run: () => {
+        setOutput(previousOutput);
+        setTrimmedCount(previousTrimmed);
+      },
     });
-    monaco.editor.setTheme("exeki-night");
-    editor.addAction({ id: "exeki-run", label: "Run script", keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter], run: () => void runActiveRef.current() });
-    editor.addAction({ id: "exeki-save", label: "Save file", keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS], run: () => void saveActiveRef.current() });
+  }, [output, trimmedCount, notify]);
+
+  const revealProblem = useCallback((line: OutputLine) => {
+    if (!line.tabId || typeof line.line !== "number") return;
+    const targetExists = tabsRef.current.some((tab) => tab.id === line.tabId);
+    if (!targetExists) return;
+    setActiveTabId(line.tabId);
+    setReveal({ tabId: line.tabId, line: line.line, nonce: ++revealNonceRef.current });
+  }, []);
+
+  const revealProblemsTab = useCallback(() => {
+    setOutputOpen(true);
+    setActiveOutputView("problems");
+  }, []);
+
+  const startExplorerResize = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = explorerWidth;
+      let latest = startWidth;
+      document.body.classList.add("is-resizing");
+
+      const onMove = (moveEvent: PointerEvent) => {
+        latest = clamp(startWidth + (moveEvent.clientX - startX), 176, 440);
+        setExplorerWidth(latest);
+      };
+      const onEnd = () => {
+        document.body.classList.remove("is-resizing");
+        writeStoredNumber(EXPLORER_WIDTH_KEY, latest);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+    },
+    [explorerWidth],
+  );
+
+  const nudgeExplorerWidth = useCallback((delta: number) => {
+    setExplorerWidth((current) => {
+      const next = clamp(current + delta, 176, 440);
+      writeStoredNumber(EXPLORER_WIDTH_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const resetExplorerWidth = useCallback(() => {
+    setExplorerWidth(DEFAULT_EXPLORER_WIDTH);
+    writeStoredNumber(EXPLORER_WIDTH_KEY, DEFAULT_EXPLORER_WIDTH);
+  }, []);
+
+  const startOutputResize = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startY = event.clientY;
+      const startHeight = outputHeight;
+      const maxHeight = Math.min(520, Math.floor(window.innerHeight * 0.62));
+      let latest = startHeight;
+      document.body.classList.add("is-resizing-vertical");
+
+      const onMove = (moveEvent: PointerEvent) => {
+        latest = clamp(startHeight + (startY - moveEvent.clientY), 120, maxHeight);
+        setOutputHeight(latest);
+      };
+      const onEnd = () => {
+        document.body.classList.remove("is-resizing-vertical");
+        writeStoredNumber(OUTPUT_HEIGHT_KEY, latest);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+    },
+    [outputHeight],
+  );
+
+  const nudgeOutputHeight = useCallback((delta: number) => {
+    setOutputHeight((current) => {
+      const next = clamp(current + delta, 120, 520);
+      writeStoredNumber(OUTPUT_HEIGHT_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const resetOutputHeight = useCallback(() => {
+    setOutputHeight(DEFAULT_OUTPUT_HEIGHT);
+    writeStoredNumber(OUTPUT_HEIGHT_KEY, DEFAULT_OUTPUT_HEIGHT);
+  }, []);
+
+  const openQuickOpen = useCallback(() => {
+    setPaletteMode("files");
+    setPaletteOpen(true);
+  }, []);
+
+  const openCommandPalette = useCallback(() => {
+    setPaletteMode("commands");
+    setPaletteOpen(true);
+  }, []);
+
+  const shortcutHandlersRef = useRef({
+    openCommandPalette,
+    openQuickOpen,
+    newTab,
+    saveActive,
+    saveActiveAs,
+    openFile,
+    openWorkspace,
+    closeTab,
+    reopenClosedTab,
+    runActive,
+    stopRun,
+  });
+  shortcutHandlersRef.current = {
+    openCommandPalette,
+    openQuickOpen,
+    newTab,
+    saveActive,
+    saveActiveAs,
+    openFile,
+    openWorkspace,
+    closeTab,
+    reopenClosedTab,
+    runActive,
+    stopRun,
   };
 
-  return <main className="window-shell">
-    <header className="titlebar" data-tauri-drag-region onDoubleClick={() => { void appWindow?.toggleMaximize(); }}>
-      <div className="brand"><span className="brand-mark"><Braces size={17} strokeWidth={2.4} /></span><span className="brand-name">exeki</span><span className="brand-divider" /><span className="brand-product">Luau studio</span></div>
-      <div className="title-center"><span className={attachStatus?.state === "ready" ? "environment-dot ready" : "environment-dot"} />{attachStatus?.state === "ready" ? "ROBLOX ATTACHED" : desktop ? "NOT ATTACHED" : "DESKTOP PREVIEW"}</div>
-      <div className="title-actions"><button className="icon-button title-help" aria-label="About Exeki External" onClick={() => setNotice("Exeki External attaches to a running Roblox client from outside (no DLL/PE injection). Attach a RobloxPlayerBeta.exe process to run scripts.")}><CircleHelp size={16} /></button><div className="window-controls"><button className="window-control" aria-label="Minimize" onClick={() => { void appWindow?.minimize(); }} /><button className="window-control maximize" aria-label="Maximize or restore" onClick={() => { void appWindow?.toggleMaximize(); }} /><button className="window-control close" aria-label="Close" onClick={() => { if (appWindow) { void appWindow.destroy().catch(() => appWindow.close().catch(() => undefined)); } else { window.close(); } }} /></div></div>
-    </header>
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const ctrl = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
 
-    <div className="workspace-head"><div className="workspace-crumb"><Folder size={15} /><span>{workspace ? prettyPath(workspace) : "Untitled workspace"}</span><ChevronDown size={13} /></div><div className="head-actions"><span className={attachStatus?.state === "ready" ? "safe-pill attached" : "safe-pill"}><ShieldCheck size={13} /> {attachStatus?.state === "ready" ? `Roblox attached (${attachStatus.pid})` : attachStatus?.state === "attached" || attachStatus?.state === "initializing" || attaching ? "Attaching to Roblox..." : "Not attached"}</span><button className="subtle-button" onClick={() => { setShowAttach((value) => !value); void refreshProcesses(); }}>{attachStatus ? "Roblox session" : "Attach Roblox"}</button><span className="head-divider" /><button className="subtle-button" onClick={() => void openWorkspace()}><FolderOpen size={14} /> Open workspace</button><button className="head-icon" aria-label="New file" onClick={newTab}><FilePlus2 size={16} /></button></div></div>
-    {showAttach && <div className="attach-bar"><div className="attach-copy"><strong>Roblox client</strong><span>{attachStatus ? `${attachStatus.state}${attachStatus.detail ? " - " + attachStatus.detail : ""}` : "Select a running RobloxPlayerBeta.exe process. Exeki External attaches from outside (no DLL/PE injection), uses a version-specific profile, and may be unstable under Hyperion."}</span></div><div className="attach-controls"><select className="attach-select" value={selectedPid} onChange={(event) => setSelectedPid(Number(event.target.value))}><option value={0}>Select process...</option>{robloxProcesses.map((process) => <option key={process.pid} value={process.pid}>{process.pid} - {process.clientVersion || process.name}</option>)}</select><button className="subtle-button" onClick={() => void refreshProcesses()}>Refresh</button>{attachStatus ? <button className="subtle-button" onClick={() => void detachFromRoblox()}>Detach</button> : <button className="run-button attach-action" disabled={attaching} onClick={() => void attachToRoblox()}><span>{attaching ? "Attaching..." : "Attach External"}</span></button>}</div></div>}
+      if (event.key === "F1") {
+        event.preventDefault();
+        setAboutOpen(true);
+        return;
+      }
+      if (event.shiftKey && event.key === "F5") {
+        event.preventDefault();
+        void shortcutHandlersRef.current.stopRun();
+        return;
+      }
+      if (!ctrl) return;
 
-    <div className="main-grid" data-explorer={explorerOpen} data-panel={outputOpen}>
-      <nav className="activity-rail" aria-label="Main navigation">
-        <button className="rail-item selected" aria-label="Explorer"><PanelLeftClose size={18} /><span className="rail-indicator" /></button>
-        <button className="rail-item" aria-label="Search" onClick={() => setNotice("Search across workspace is coming soon.")}><Search size={18} /></button>
-        <div className="rail-spacer" />
-        <button className="rail-item" aria-label="Settings" onClick={() => setNotice(`Editor text size: ${fontSize}px. Use the Aâˆ’ and A+ controls in the status bar.`)}><Settings2 size={18} /></button>
-      </nav>
+      if (key === "k") {
+        event.preventDefault();
+        shortcutHandlersRef.current.openCommandPalette();
+      } else if (key === "p") {
+        event.preventDefault();
+        shortcutHandlersRef.current.openQuickOpen();
+      } else if (key === "n" && !event.shiftKey) {
+        event.preventDefault();
+        shortcutHandlersRef.current.newTab();
+      } else if (key === "s") {
+        event.preventDefault();
+        if (event.shiftKey) void shortcutHandlersRef.current.saveActiveAs();
+        else void shortcutHandlersRef.current.saveActive();
+      } else if (key === "o") {
+        event.preventDefault();
+        if (event.shiftKey) void shortcutHandlersRef.current.openWorkspace();
+        else void shortcutHandlersRef.current.openFile();
+      } else if (event.key === ",") {
+        event.preventDefault();
+        setSettingsOpen(true);
+      } else if (key === "w") {
+        event.preventDefault();
+        const active = activeTabRef.current;
+        if (active) shortcutHandlersRef.current.closeTab(active.id);
+      } else if (key === "t" && event.shiftKey) {
+        event.preventDefault();
+        shortcutHandlersRef.current.reopenClosedTab();
+      } else if (key === "b") {
+        event.preventDefault();
+        setExplorerOpen((value) => !value);
+      } else if (key === "j") {
+        event.preventDefault();
+        setOutputOpen((value) => !value);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        void shortcutHandlersRef.current.runActive();
+      } else if (event.key === "Tab") {
+        const list = tabsRef.current;
+        if (list.length > 1) {
+          event.preventDefault();
+          const currentIndex = list.findIndex((tab) => tab.id === activeTabRef.current?.id);
+          const step = event.shiftKey ? -1 : 1;
+          const next = list[(currentIndex + step + list.length) % list.length];
+          if (next) setActiveTabId(next.id);
+        }
+      } else if (key >= "1" && key <= "9" && !event.shiftKey && !event.altKey) {
+        const index = Number(key) - 1;
+        const target = tabsRef.current[index];
+        if (target) {
+          event.preventDefault();
+          setActiveTabId(target.id);
+        }
+      }
+    };
 
-      {explorerOpen && <aside className="explorer-pane">
-        <div className="pane-heading"><span>Explorer</span><button className="icon-button" aria-label="Collapse explorer" onClick={() => setExplorerOpen(false)}><PanelLeftClose size={15} /></button></div>
-        <button className="tree-root" onClick={() => setExpanded(!expanded)}>{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={14} /><span>{workspace ? prettyPath(workspace).split("/").at(-1) : "OPEN A WORKSPACE"}</span><button className="tree-tool" aria-label="Open workspace" onClick={(event) => { event.stopPropagation(); void openWorkspace(); }}><FolderOpen size={14} /></button></button>
-        {expanded && <div className="file-list">
-          {files.map((file) => file.is_dir
-            ? <div key={file.path} className="file-row folder-row" style={{ paddingLeft: `${12 + file.depth * 12}px` }}><Folder size={14} /><span>{file.name.split("/").at(-1)}</span></div>
-            : <button key={file.path} className={`file-row ${activePath === file.path ? "active" : ""}`} style={{ paddingLeft: `${12 + file.depth * 12}px` }} onClick={() => void openFile(file.path)}><FileCode2 size={14} /><span>{file.name.split("/").at(-1)}</span></button>)}
-          {!files.some((file) => !file.is_dir) && <div className="tree-empty"><span className="tree-empty-mark"><Code2 size={18} /></span><strong>{workspace ? "No Luau files yet" : "Your workspace starts here"}</strong><span>{workspace ? "Save a new .luau file into this folder to begin." : "Open a folder to see your Luau files, or begin with the starter tab."}</span>{recentWorkspaces[0] && !workspace && <button className="recent-workspace" onClick={() => void openRecentWorkspace(recentWorkspaces[0])}><Clock3 size={12} /> Continue {prettyPath(recentWorkspaces[0])}</button>}<button onClick={() => void openWorkspace()}>{workspace ? "Choose another folder" : "Choose folder"}</button></div>}
-        </div>}
-        <div className="explorer-footer"><span className="footer-label">RUNTIME APIS</span><span className="api-chip">print</span><span className="api-chip">warn</span><span className="api-note">No filesystem or network access</span></div>
-      </aside>}
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-      <section className="editor-column">
-        <div className="tabbar">
-          <div className="tabs-scroll">{tabs.map((tab) => <button key={tab.path} className={`file-tab ${tab.path === activePath ? "active" : ""}`} onClick={() => setActivePath(tab.path)}><FileCode2 size={14} /><span>{tab.name}</span>{tab.dirty && <i className="dirty-dot" />}<span className="tab-close" onClick={(event) => { event.stopPropagation(); closeTab(tab.path); }}><X size={12} /></span></button>)}</div>
-          <button className="icon-button add-tab" aria-label="New tab" onClick={newTab}><Plus size={15} /></button>
-          <div className="tab-run"><button className={`run-button ${running ? "is-running" : ""}`} onClick={() => running ? void stopRun() : void runActive()} title={running ? "Stop script (Shift+F5)" : "Run script (Ctrl+Enter)"}>{running ? <Square size={13} fill="currentColor" /> : <Play size={14} fill="currentColor" />}<span>{running ? "Stop" : (attachStatus?.state === "ready" || attachStatus?.state === "attached" ? "Run in Roblox" : "Run")}</span><kbd>{running ? "Shift+F5" : "âŒƒ â†µ"}</kbd></button></div>
+  const paletteItems = useMemo<PaletteItem[]>(() => {
+    if (paletteMode === "files") {
+      const items: PaletteItem[] = [];
+      const seenPaths = new Set<string>();
+
+      for (const tab of tabs) {
+        if (tab.path) seenPaths.add(tab.path);
+        items.push({
+          id: `tab:${tab.id}`,
+          label: tab.name,
+          description: tab.path ? relativeName(tab.path, workspace) : "Open tab",
+          action: () => setActiveTabId(tab.id),
+        });
+      }
+
+      for (const entry of files) {
+        if (entry.is_dir || seenPaths.has(entry.path)) continue;
+        items.push({
+          id: `file:${entry.path}`,
+          label: baseName(entry.path),
+          description: relativeName(entry.path, workspace),
+          action: () => void openFile(entry.path),
+        });
+      }
+
+      return items;
+    }
+
+    return [
+      {
+        id: "cmd:attach",
+        label: mode === "ready" ? "Manage Roblox session" : "Attach to Roblox client",
+        description: copy.limits,
+        action: openAttachDialog,
+      },
+      {
+        id: "cmd:run",
+        label: running ? "Stop active run" : copy.runLabel,
+        description: running ? "Send cooperative stop to the external bridge" : runDisabledReason,
+        shortcut: running ? "Shift+F5" : "Ctrl+Enter",
+        action: () => (running ? void stopRun() : void runActive()),
+      },
+      {
+        id: "cmd:new",
+        label: "New file",
+        shortcut: "Ctrl+N",
+        action: newTab,
+      },
+      {
+        id: "cmd:open-workspace",
+        label: "Open workspace…",
+        shortcut: "Ctrl+Shift+O",
+        action: () => void openWorkspace(),
+      },
+      {
+        id: "cmd:open-file",
+        label: "Open file…",
+        shortcut: "Ctrl+O",
+        action: () => void openFile(),
+      },
+      {
+        id: "cmd:save",
+        label: "Save active file",
+        shortcut: "Ctrl+S",
+        action: () => void saveActive(),
+      },
+      {
+        id: "cmd:save-as",
+        label: "Save active file as…",
+        shortcut: "Ctrl+Shift+S",
+        action: () => void saveActiveAs(),
+      },
+      {
+        id: "cmd:toggle-explorer",
+        label: explorerOpen ? "Hide explorer" : "Show explorer",
+        shortcut: "Ctrl+B",
+        action: () => setExplorerOpen((value) => !value),
+      },
+      {
+        id: "cmd:toggle-output",
+        label: outputOpen ? "Hide output panel" : "Show output panel",
+        shortcut: "Ctrl+J",
+        action: () => setOutputOpen((value) => !value),
+      },
+      {
+        id: "cmd:clear-console",
+        label: "Clear console output",
+        action: clearConsole,
+      },
+      {
+        id: "cmd:reopen-tab",
+        label: "Reopen closed tab",
+        shortcut: "Ctrl+Shift+T",
+        action: reopenClosedTab,
+      },
+      {
+        id: "cmd:settings",
+        label: "Open settings",
+        shortcut: "Ctrl+,",
+        action: () => setSettingsOpen(true),
+      },
+      {
+        id: "cmd:about",
+        label: "About Exeki External",
+        shortcut: "F1",
+        action: () => setAboutOpen(true),
+      },
+    ];
+  }, [
+    paletteMode,
+    tabs,
+    files,
+    workspace,
+    mode,
+    copy.limits,
+    copy.runLabel,
+    running,
+    runDisabledReason,
+    explorerOpen,
+    outputOpen,
+    openAttachDialog,
+    runActive,
+    stopRun,
+    newTab,
+    openWorkspace,
+    openFile,
+    saveActive,
+    saveActiveAs,
+    clearConsole,
+    reopenClosedTab,
+  ]);
+
+  const gridStyle = { "--explorer-width": `${explorerWidth}px` } as CSSProperties;
+  const stackStyle = { "--output-height": `${outputHeight}px` } as CSSProperties;
+
+  return (
+    <main className="app-shell">
+      <TitleBar
+        desktop={desktop}
+        mode={mode}
+        pid={attachStatus?.pid ?? null}
+        maximized={maximized}
+        onOpenRuntime={openAttachDialog}
+        onAbout={() => setAboutOpen(true)}
+        onMinimize={() => {
+          void appWindow?.minimize().catch(() => undefined);
+        }}
+        onToggleMaximize={() => {
+          void appWindow?.toggleMaximize().catch(() => undefined);
+        }}
+        onClose={requestWindowClose}
+      />
+
+      <WorkspaceBar
+        workspace={workspace}
+        recentWorkspaces={recentWorkspaces}
+        activeName={activeTab?.name ?? null}
+        activeDirty={Boolean(activeTab?.dirty)}
+        mode={mode}
+        onOpenWorkspace={() => void openWorkspace()}
+        onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
+        onOpenFile={() => void openFile()}
+        onSave={() => void saveActive()}
+        onOpenRuntime={openAttachDialog}
+        onQuickOpen={openQuickOpen}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <div className="workspace-body">
+        <ActivityRail
+          explorerOpen={explorerOpen}
+          onToggleExplorer={() => setExplorerOpen((value) => !value)}
+          onQuickOpen={openQuickOpen}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenAbout={() => setAboutOpen(true)}
+        />
+
+        <div className="main-grid" data-explorer={explorerOpen} style={gridStyle}>
+          {explorerOpen ? (
+            <>
+              <button
+                type="button"
+                className="explorer-scrim"
+                aria-label="Close explorer"
+                onClick={() => setExplorerOpen(false)}
+              />
+              <aside className="explorer-pane" aria-label="Explorer">
+                <Explorer
+                  workspace={workspace}
+                  files={files}
+                  loading={filesLoading}
+                  error={filesError}
+                  activePath={activeTab?.path ?? null}
+                  recentWorkspaces={recentWorkspaces}
+                  mode={mode}
+                  onOpenWorkspace={() => void openWorkspace()}
+                  onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
+                  onOpenFile={(path) => void openFile(path)}
+                  onRefresh={() => void refreshTree()}
+                  onCollapse={() => setExplorerOpen(false)}
+                />
+              </aside>
+              <ResizeHandle
+                orientation="vertical"
+                label="Resize explorer"
+                className="explorer-resize"
+                onPointerDown={startExplorerResize}
+                onNudge={nudgeExplorerWidth}
+                onReset={resetExplorerWidth}
+              />
+            </>
+          ) : null}
+
+          <div className="editor-stack" style={stackStyle}>
+            <EditorPane
+              tabs={tabs}
+              activeTab={activeTab}
+              workspace={workspace}
+              running={running}
+              runLabel={copy.runLabel}
+              canRun={canRun}
+              runDisabledReason={runDisabledReason}
+              settings={settings}
+              problems={problems}
+              reveal={reveal}
+              onSelectTab={setActiveTabId}
+              onCloseTab={closeTab}
+              onCloseOthers={closeOthers}
+              onCloseRight={closeRight}
+              onNewTab={newTab}
+              onOpenFile={() => void openFile()}
+              onOpenWorkspace={() => void openWorkspace()}
+              onChange={handleEditorChange}
+              onRun={() => void runActive()}
+              onStop={() => void stopRun()}
+              onSave={() => void saveActive()}
+              onCursor={setCursor}
+              onRevealProblems={revealProblemsTab}
+              onNotify={notify}
+            />
+
+            {outputOpen ? (
+              <>
+                <ResizeHandle
+                  orientation="horizontal"
+                  label="Resize output panel"
+                  onPointerDown={startOutputResize}
+                  onNudge={nudgeOutputHeight}
+                  onReset={resetOutputHeight}
+                />
+                <OutputPanel
+                  output={output}
+                  trimmedCount={trimmedCount}
+                  running={running}
+                  mode={mode}
+                  settings={settings}
+                  activeView={activeOutputView}
+                  onViewChange={setActiveOutputView}
+                  onClose={() => setOutputOpen(false)}
+                  onClear={clearConsole}
+                  onRevealProblem={revealProblem}
+                  onOpenRuntime={openAttachDialog}
+                  onNotify={notify}
+                />
+              </>
+            ) : null}
+          </div>
         </div>
-        <div className="editor-meta"><div className="breadcrumbs"><span>{workspace ? prettyPath(workspace) : "scratch"}</span><ChevronRight size={12} /><span>{activeTab?.name ?? "No file"}</span></div><div className="file-type"><span className="luau-glyph">Î»</span>Luau</div></div>
-        <div className="editor-wrap">{activeTab ? <Editor height="100%" language="luau" theme="exeki-night" value={activeTab.content} onChange={(value) => updateActive(value ?? "")} onMount={onEditorMount} options={monacoOptions} loading={<div className="editor-loading"><span className="loading-mark"><Braces size={20} /></span>Preparing your editor...</div>} /> : <div className="no-file"><FileCode2 size={24} /><span>Open a file or create a new tab</span></div>}</div>
-        <div className="editor-foot"><span><span className="status-dot" />{running ? ((attachStatus?.state === "ready" || attachStatus?.state === "attached") ? "Executing in Roblox" : "Executing locally") : (attachStatus?.state === "ready" || attachStatus?.state === "attached" ? "Ready (External)" : attachStatus?.state === "initializing" ? "Waiting for Roblox..." : "Ready")}</span><span>UTF-8</span><span>LF</span><span>{activeTab?.content.split("\n").length ?? 0} lines</span><div className="font-controls"><button onClick={() => setFontSize((size) => Math.max(11, size - 1))} aria-label="Decrease editor font size">Aâˆ’</button><span>{fontSize}px</span><button onClick={() => setFontSize((size) => Math.min(22, size + 1))} aria-label="Increase editor font size">A+</button></div><span>Luau</span></div>
-      </section>
+      </div>
 
-      {outputOpen && <section className="output-pane">
-        <div className="output-heading"><div className="output-tabs"><button className={activePanel === "console" ? "active" : ""} onClick={() => setActivePanel("console")}><Terminal size={14} />Console{outputCount > 0 && <span className="count-badge">{outputCount}</span>}</button><button className={activePanel === "problems" ? "active" : ""} onClick={() => setActivePanel("problems")}><AlertCircle size={14} />Problems{problemCount > 0 && <span className="count-badge problem-count">{problemCount}</span>}</button></div><div className="output-actions"><button className="icon-button" aria-label="Clear output" onClick={() => setOutput([])}><Activity size={14} /></button><button className="icon-button" aria-label="Hide panel" onClick={() => setOutputOpen(false)}><PanelBottomClose size={15} /></button></div></div>
-        <div className="output-content">
-          {activePanel === "console" ? output.length ? <div className="console-lines">{output.map((line) => <div className={`console-line ${line.kind}`} key={line.id}><span className="console-time">{line.time}</span><span className="console-kind">{line.kind === "output" ? ">" : line.kind === "system" ? "*" : line.kind === "warning" ? "!" : line.kind.includes("error") ? "x" : "+"}</span><span className="console-text">{line.text}</span></div>)}</div> : <div className="console-empty"><div className="console-empty-icon"><Terminal size={18} /></div><span>Output from your runs will appear here.</span><span className="console-hint">Press <kbd>Ctrl</kbd> <b>+</b> <kbd>Enter</kbd> to run</span></div> : <div className="console-empty"><div className="console-empty-icon"><ShieldCheck size={18} /></div><span>{problemCount ? `${problemCount} runtime issue${problemCount === 1 ? "" : "s"} recorded.` : "No problems detected."}</span></div>}
-        </div>
-        <div className="output-status"><span className="status-dot" />{attachStatus?.state === "ready" ? "Roblox external" : attachStatus ? "Attaching..." : "Not attached"}<span className="output-status-right">{attachStatus?.state === "ready" || attachStatus?.state === "attached" || attachStatus?.state === "attaching" ? "External · no DLL · stop cooperative · 30s timeout" : "Attach Roblox to run scripts"}</span></div>
-      </section>}
-    </div>
-    {!explorerOpen && <button className="reopen-explorer" aria-label="Show explorer" onClick={() => setExplorerOpen(true)}><Folder size={15} /></button>}
-    {!outputOpen && <button className="reopen-output" onClick={() => setOutputOpen(true)}><Terminal size={14} /> Output</button>}
-    {notice && <div className="toast" role="status"><span>{notice}</span><button aria-label="Dismiss" onClick={() => setNotice("")}><X size={14} /></button></div>}
-    <footer className="bottom-bar"><div><span className="bottom-brand"><span className="brand-mark small"><Braces size={11} /></span>Exeki External</span><span className="bottom-separator" />{desktop ? "Local session" : "UI preview"}<span className="session-privacy"><ShieldCheck size={12} /> Your code stays on this device</span></div><div><Clock3 size={13} />{attachStatus?.state === "ready" ? "Attached to Roblox" : "No run history saved"}</div></footer>
-  </main>;
+      {!outputOpen ? (
+        <button
+          type="button"
+          className="reopen-output"
+          title="Show output panel (Ctrl+J)"
+          onClick={() => setOutputOpen(true)}
+        >
+          <Terminal size={13} aria-hidden="true" />
+          Output
+          {errorCount > 0 ? <span className="reopen-output-count">{errorCount}</span> : null}
+        </button>
+      ) : null}
+
+      <StatusBar
+        runLabel={runStatus.label}
+        runTone={runStatus.tone}
+        workspace={workspace}
+        activeName={activeTab?.name ?? null}
+        activePath={activeTab?.path ?? null}
+        activeDirty={Boolean(activeTab?.dirty)}
+        cursor={cursor}
+        settings={settings}
+        outputOpen={outputOpen}
+        privacy={copy.privacy}
+        onFontSize={(fontSize) => updateSettings({ fontSize })}
+        onToggleOutput={() => setOutputOpen((value) => !value)}
+      />
+
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
+
+      <AttachDialog
+        open={attachOpen}
+        desktop={desktop}
+        status={attachStatus}
+        processes={robloxProcesses}
+        selectedPid={selectedPid}
+        loading={processesLoading}
+        error={processesError}
+        attachError={attachError}
+        attaching={attaching}
+        onClose={() => setAttachOpen(false)}
+        onRefresh={() => void refreshProcesses()}
+        onSelectPid={setSelectedPid}
+        onAttach={() => void attachToRoblox()}
+        onDetach={() => void detachFromRoblox()}
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        settings={settings}
+        workspace={workspace}
+        recentWorkspaces={recentWorkspaces}
+        onChange={updateSettings}
+        onReset={resetSettings}
+        onClose={() => setSettingsOpen(false)}
+        onOpenWorkspace={() => {
+          setSettingsOpen(false);
+          void openWorkspace();
+        }}
+        onOpenRecentWorkspace={(path) => {
+          setSettingsOpen(false);
+          void openRecentWorkspace(path);
+        }}
+      />
+
+      <AboutDialog
+        open={aboutOpen}
+        onClose={() => setAboutOpen(false)}
+        onOpenSettings={() => {
+          setAboutOpen(false);
+          setSettingsOpen(true);
+        }}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        mode={paletteMode}
+        items={paletteItems}
+        onModeChange={setPaletteMode}
+        onClose={() => setPaletteOpen(false)}
+      />
+
+      <ConfirmDialog state={confirmState} onClose={() => setConfirmState(null)} />
+    </main>
+  );
 }
-
