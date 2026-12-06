@@ -109,16 +109,24 @@ export default function App() {
       if (payload.state === "detached" || payload.state === "disconnected") {
         setAttachStatus(null);
         setAttaching(false);
+        if (payload.detail) {
+          addLine("warning", payload.detail);
+          setNotice(payload.detail);
+        }
         return;
       }
       setAttachStatus(payload);
       if (payload.state === "ready" || payload.state === "error") {
         setAttaching(false);
+        if (payload.state === "error" && payload.detail) {
+          addLine("runtime_error", payload.detail);
+          setNotice(payload.detail);
+        }
       }
     }).then((stop) => { unlisten = stop; });
     void invoke<AttachStatus | null>("executor_status").then((status) => { if (status) setAttachStatus(status); }).catch(() => undefined);
     return () => { unlisten?.(); };
-  }, [desktop]);
+  }, [desktop, addLine]);
 
   useEffect(() => {
     if (!desktop) return;

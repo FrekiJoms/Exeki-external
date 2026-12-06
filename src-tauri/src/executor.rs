@@ -246,6 +246,7 @@ fn parse_json_string_field(line: &str, key: &str) -> Option<String> {
 fn spawn_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, session: Arc<RemoteSession>, stdout: std::process::ChildStdout) {
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
+        let mut last_detail = String::new();
         for line in reader.lines().flatten() {
             let event = parse_json_string_field(&line, "event").unwrap_or_default();
             match event.as_str() {
@@ -259,6 +260,7 @@ fn spawn_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, 
                 }
                 "starting" | "ready" | "error" | "detached" => {
                     let detail = parse_json_string_field(&line, "detail").unwrap_or_default();
+                    if !detail.is_empty() { last_detail = detail.clone(); }
                     let mapped = if event == "starting" { "attaching" } else { event.as_str() };
                     session.set_state(mapped);
                     emit_status(&app, AttachStatus {
@@ -275,7 +277,9 @@ fn spawn_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, 
         }
 
         let current = session.get_state();
-        let detail = if current == "ready" || current == "attaching" {
+        let detail = if !last_detail.is_empty() && (current == "error" || current == "attaching" || current == "ready") {
+            format!("External bridge exited: {}", last_detail)
+        } else if current == "ready" || current == "attaching" {
             "The external bridge exited. Detach and reattach after joining a game.".to_string()
         } else {
             "The external bridge exited.".to_string()
