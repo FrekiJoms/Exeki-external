@@ -54,9 +54,9 @@ constexpr size_t kMaxWrapperOutputLines = 4_000;
 constexpr size_t kMaxArrayRead = 512;
 constexpr size_t kMaxNodeCount = 1u << 20;
 
-constexpr DWORD kCallTimeoutMs = 15'000;
-constexpr DWORD kWarmupDeadlineMs = 60'000;
-constexpr DWORD kMaxRunMs = 30'000; // cooperative: script may keep running in-game if it never yields/checks
+constexpr DWORD kCallTimeoutMs = 15000;
+constexpr DWORD kWarmupDeadlineMs = 60000;
+constexpr DWORD kMaxRunMs = 30000; // cooperative: script may keep running in-game if it never yields/checks
 
 // ---------------------------------------------------------------------------
 // Roblox / Luau layout offsets (Roblox 0.749, vendored Luau).
@@ -1111,7 +1111,7 @@ bool configure_thread_extra_space(uint64_t thread, std::string& error) {
 void set_proto_capabilities(uint64_t proto, int depth, std::vector<uint64_t>& visited) {
     if (!proto || depth > 64) return;
     if (std::find(visited.begin(), visited.end(), proto) != visited.end()) return;
-    if (visited.size() > 20'000) return;
+    if (visited.size() > 20000) return;
     visited.push_back(proto);
 
     // VMValue3: stored = desired ^ (uintptr_t)this.
@@ -1121,7 +1121,7 @@ void set_proto_capabilities(uint64_t proto, int depth, std::vector<uint64_t>& vi
     uint64_t children = 0;
     int32_t count = 0;
     if (!read_at(proto + kProtoChildren, children) || !read_at(proto + kProtoChildCount, count)) return;
-    if (!children || count <= 0 || count > 100'000) return;
+    if (!children || count <= 0 || count > 100000) return;
     for (int32_t index = 0; index < count; ++index) {
         uint64_t child = 0;
         if (!read_at(children + static_cast<uint64_t>(index) * sizeof(uint64_t), child)) return;
@@ -1420,7 +1420,7 @@ void run_worker(std::shared_ptr<RunJob> job) {
     }
 
     uint64_t state_table = 0;
-    const ULONGLONG state_deadline = GetTickCount64() + 5'000;
+    const ULONGLONG state_deadline = GetTickCount64() + 5000;
     while (!state_table && !g_shutdown.load() && GetTickCount64() < state_deadline) {
         find_global_table(state_table);
         if (!state_table) Sleep(20);
@@ -1485,12 +1485,12 @@ void run_worker(std::shared_ptr<RunJob> job) {
             finish("stopped");
             return;
         }
-        if (job->cancel.load() && view.status == "scheduled" && GetTickCount64() - cancel_time > 2'000) {
+        if (job->cancel.load() && view.status == "scheduled" && GetTickCount64() - cancel_time > 2000) {
             pop_anchor(anchor, anchor + sizeof(RemoteTValue));
             finish("stopped");
             return;
         }
-        if (job->cancel.load() && cancel_written && GetTickCount64() - cancel_time > 5'000 && view.status == "running") {
+        if (job->cancel.load() && cancel_written && GetTickCount64() - cancel_time > 5000 && view.status == "running") {
             emit_run_event(job->id, "warning", "Stop is cooperative: the script is still running (no print/warn checkpoint). Detach to abandon the bridge.");
             cancel_time = GetTickCount64(); // avoid spamming
         }
