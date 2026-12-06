@@ -1675,7 +1675,7 @@ void warmup_worker(const Profile profile) {
                     g_gt = gt;
                     g_ready.store(true, std::memory_order_release);
                     emit_status("ready",
-                                "External bridge ready. Luau is loaded through Roblox's own VM; no DLL was injected.",
+                                "External bridge ready. The manually mapped payload is connected and Luau is loaded through Roblox's own VM.",
                                 script_context, g_base);
                     return;
                 }
