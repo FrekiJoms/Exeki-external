@@ -33,6 +33,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cmake -S src-tauri/executor -B src-tauri/executor/build -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build src-tauri/executor/build --config Release --target exeki-external-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build src-tauri/executor/build --config Release --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir src-tauri/executor/build -C Release --output-on-failure
