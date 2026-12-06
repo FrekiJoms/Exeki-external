@@ -1502,18 +1502,19 @@ void run_worker(std::shared_ptr<RunJob> job) {
 // ---------------------------------------------------------------------------
 // Startup
 // ---------------------------------------------------------------------------
+bool resolve_signature(const char* name, const std::vector<const char*>& patterns, uint64_t& out, std::string& error) {
+    for (const char* text : patterns) {
+        Pattern pattern;
+        if (!parse_pattern(text, pattern)) continue;
+        out = scan_pattern(pattern);
+        if (out) return true;
+    }
+    error = std::string("Could not find ") + name + " in RobloxPlayerBeta.exe. Refresh the signatures for this client version.";
+    return false;
+}
+
 bool resolve_signature(const char* name, const char* text, uint64_t& out, std::string& error) {
-    Pattern pattern;
-    if (!parse_pattern(text, pattern)) {
-        error = std::string("Invalid signature for ") + name + ".";
-        return false;
-    }
-    out = scan_pattern(pattern);
-    if (!out) {
-        error = std::string("Could not find ") + name + " in RobloxPlayerBeta.exe. Refresh the signatures for this client version.";
-        return false;
-    }
-    return true;
+    return resolve_signature(name, std::vector<const char*>{text}, out, error);
 }
 
 bool initialize_process(const Profile& profile, std::string& error) {
@@ -1555,17 +1556,27 @@ bool initialize_process(const Profile& profile, std::string& error) {
     g_get_lua_state = g_base + profile.get_lua_state;
 
     if (!resolve_signature("Luau::lua_resume",
-                           "48 89 74 24 10 57 48 83 EC ?? 49 63 F0 48 8B F9 44 8B C6 E8 ?? ?? ?? ?? 85 C0 75 ?? 48 8B 47 78",
+                           {
+                               "48 89 74 24 10 57 48 83 EC ?? 49 63 F0 48 8B F9 44 8B C6 E8 ?? ?? ?? ?? 85 C0 75 ?? 48 8B 47 78",
+                               "48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0 75 ? 48 8B 47",
+                               "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0",
+                           },
                            g_lua_resume, error)) {
         return false;
     }
     if (!resolve_signature("Luau::luau_load",
-                           "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC ?? ?? ?? ?? 4C 8B F2 48 8B D9 C6 45 67 ??",
+                           {
+                               "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC ?? ?? ?? ?? 4C 8B F2 48 8B D9 C6 45 67 ??",
+                               "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C 8B F2",
+                           },
                            g_luau_load, error)) {
         return false;
     }
     if (!resolve_signature("luaE_newthread",
-                           "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8 44 0F B6 42 ? C6 00 ? 41 80 E0 ? 44 88 40 ?",
+                           {
+                               "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8 44 0F B6 42 ? C6 00 ? 41 80 E0 ? 44 88 40 ?",
+                               "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8",
+                           },
                            g_newthread, error)) {
         return false;
     }
