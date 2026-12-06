@@ -179,6 +179,9 @@ struct Profile {
     uint32_t job_script_context = 0;
     uint32_t jobs_begin = 0;
     uint32_t jobs_end = 0;
+    std::string sig_lua_resume;
+    std::string sig_luau_load;
+    std::string sig_luae_newthread;
 };
 
 std::string read_file(const std::string& path) {
@@ -224,6 +227,20 @@ bool load_profile(const std::string& path, Profile& profile) {
     if (json_offset(text, "job_script_context", "jobScriptContext", value)) profile.job_script_context = static_cast<uint32_t>(value);
     if (json_offset(text, "jobs_begin", "jobsBegin", value)) profile.jobs_begin = static_cast<uint32_t>(value);
     if (json_offset(text, "jobs_end", "jobsEnd", value)) profile.jobs_end = static_cast<uint32_t>(value);
+
+    // Optional signature overrides (flat JSON strings).
+    std::map<std::string, exeki::json::Value> obj;
+    std::string err;
+    if (exeki::json::parse_object(text, obj, err)) {
+        auto get = [&](const char* k) -> std::string {
+            auto it = obj.find(k);
+            if (it == obj.end() || it->second.is_number) return {};
+            return it->second.string;
+        };
+        profile.sig_lua_resume = get("sig_lua_resume");
+        profile.sig_luau_load = get("sig_luau_load");
+        profile.sig_luae_newthread = get("sig_luae_newthread");
+    }
 
     return profile.task_scheduler && profile.whjs_vtable && profile.get_lua_state &&
            profile.opcode_table && profile.jobs_begin && profile.jobs_end &&
@@ -1555,29 +1572,30 @@ bool initialize_process(const Profile& profile, std::string& error) {
 
     g_get_lua_state = g_base + profile.get_lua_state;
 
-    if (!resolve_signature("Luau::lua_resume",
-                           {
-                               "48 89 74 24 10 57 48 83 EC ?? 49 63 F0 48 8B F9 44 8B C6 E8 ?? ?? ?? ?? 85 C0 75 ?? 48 8B 47 78",
-                               "48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0 75 ? 48 8B 47",
-                               "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0",
-                           },
-                           g_lua_resume, error)) {
+    std::vector<const char*> resume_sigs = {
+        "48 89 74 24 10 57 48 83 EC ?? 49 63 F0 48 8B F9 44 8B C6 E8 ?? ?? ?? ?? 85 C0 75 ?? 48 8B 47 78",
+        "48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0 75 ? 48 8B 47",
+        "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 63 F0 48 8B F9 44 8B C6 E8 ? ? ? ? 85 C0",
+    };
+    std::vector<const char*> load_sigs = {
+        "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC ?? ?? ?? ?? 4C 8B F2 48 8B D9 C6 45 67 ??",
+        "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C 8B F2",
+    };
+    std::vector<const char*> newthread_sigs = {
+        "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8 44 0F B6 42 ? C6 00 ? 41 80 E0 ? 44 88 40 ?",
+        "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8",
+    };
+    if (!profile.sig_lua_resume.empty()) { resume_sigs.insert(resume_sigs.begin(), profile.sig_lua_resume.c_str()); }
+    if (!profile.sig_luau_load.empty()) { load_sigs.insert(load_sigs.begin(), profile.sig_luau_load.c_str()); }
+    if (!profile.sig_luae_newthread.empty()) { newthread_sigs.insert(newthread_sigs.begin(), profile.sig_luae_newthread.c_str()); }
+
+    if (!resolve_signature("Luau::lua_resume", resume_sigs, g_lua_resume, error)) {
         return false;
     }
-    if (!resolve_signature("Luau::luau_load",
-                           {
-                               "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC ?? ?? ?? ?? 4C 8B F2 48 8B D9 C6 45 67 ??",
-                               "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C 8B F2",
-                           },
-                           g_luau_load, error)) {
+    if (!resolve_signature("Luau::luau_load", load_sigs, g_luau_load, error)) {
         return false;
     }
-    if (!resolve_signature("luaE_newthread",
-                           {
-                               "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8 44 0F B6 42 ? C6 00 ? 41 80 E0 ? 44 88 40 ?",
-                               "48 89 5C 24 ? 57 48 83 EC ? 44 0F B6 41 ? BA ? ? ? ? 48 8B F9 E8 ? ? ? ? 48 8B 57 ? 48 8B D8",
-                           },
-                           g_newthread, error)) {
+    if (!resolve_signature("luaE_newthread", newthread_sigs, g_newthread, error)) {
         return false;
     }
 
