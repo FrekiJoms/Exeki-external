@@ -1,8 +1,8 @@
-﻿{
+{
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Exeki External",
   "version": "0.1.0",
-  "identifier": "app.exeki.studio",
+  "identifier": "app.exeki.external",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -29,19 +29,22 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "category": "DeveloperTool",
     "publisher": "Exeki",
     "shortDescription": "A local workspace for Luau",
     "longDescription": "Exeki is a Windows Luau workspace with a local sandbox and an optional Roblox client attach mode.",
-    "resources": {
-      "worker/build/Release/exeki-luau-worker.exe": "worker/exeki-luau-worker.exe",
-      "executor/build/Release/exeki-injector.exe": "executor/exeki-injector.exe",
-      "executor/build/Release/exeki-payload.dll": "executor/exeki-payload.dll",
-      "executor/profiles/roblox-0.749.json": "executor/roblox-0.749.json",
-      "../LICENSES/Luau-LICENSE.txt": "licenses/Luau-LICENSE.txt"
-    }
+    "resources": [
+      "executor/exeki-external-host.exe",
+      "executor/roblox-0.749.json"
+    ]
   }
 }
-

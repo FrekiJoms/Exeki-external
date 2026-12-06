@@ -1,4 +1,4 @@
-name: Windows build
+name: Windows build (Exeki External)
 
 on:
   push:
@@ -37,6 +37,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir src-tauri/executor/build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item src-tauri/executor/build/Release/exeki-external-host.exe src-tauri/executor/exeki-external-host.exe -Force
+          Copy-Item src-tauri/executor/profiles/roblox-0.749.json src-tauri/executor/roblox-0.749.json -Force
       - run: npm ci
       - run: npm run build
       - run: npm run tauri -- build
@@ -44,3 +46,4 @@ jobs:
         with:
           name: exeki-windows-nsis
           path: src-tauri/target/release/bundle/nsis/*.exe
+

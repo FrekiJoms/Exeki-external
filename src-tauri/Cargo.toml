@@ -1,5 +1,5 @@
-[package]
-name = "exeki"
+﻿[package]
+name = "exeki-external"
 version = "0.1.0"
 description = "A local Luau workspace and sandbox"
 authors = ["Exeki"]
@@ -21,3 +21,4 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
