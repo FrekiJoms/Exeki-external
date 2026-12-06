@@ -56,6 +56,7 @@ constexpr size_t kMaxNodeCount = 1u << 20;
 
 constexpr DWORD kCallTimeoutMs = 15'000;
 constexpr DWORD kWarmupDeadlineMs = 60'000;
+constexpr DWORD kMaxRunMs = 30'000; // cooperative: script may keep running in-game if it never yields/checks
 
 // ---------------------------------------------------------------------------
 // Roblox / Luau layout offsets (Roblox 0.749, vendored Luau).
@@ -1438,6 +1439,8 @@ void run_worker(std::shared_ptr<RunJob> job) {
     RunView view;
     ULONGLONG cancel_time = 0;
 
+    const ULONGLONG started = GetTickCount64();
+
     for (;;) {
         if (g_shutdown.load()) {
             pop_anchor(anchor, anchor + sizeof(RemoteTValue));
@@ -1448,6 +1451,14 @@ void run_worker(std::shared_ptr<RunJob> job) {
         if (job->cancel.load() && !cancel_written) {
             cancel_written = write_cancel_flag(state_table);
             cancel_time = GetTickCount64();
+        }
+
+        if (GetTickCount64() - started >= kMaxRunMs) {
+            emit_run_event(job->id, "limit_exceeded",
+                           "Run timed out after 30 seconds. Stop is cooperative; if the script does not print/warn, it may still be running inside Roblox. Detach to abandon the bridge.");
+            pop_anchor(anchor, anchor + sizeof(RemoteTValue));
+            finish("completed");
+            return;
         }
 
         if (!read_run_view(state_table, view)) {
@@ -1478,6 +1489,10 @@ void run_worker(std::shared_ptr<RunJob> job) {
             pop_anchor(anchor, anchor + sizeof(RemoteTValue));
             finish("stopped");
             return;
+        }
+        if (job->cancel.load() && cancel_written && GetTickCount64() - cancel_time > 5'000 && view.status == "running") {
+            emit_run_event(job->id, "warning", "Stop is cooperative: the script is still running (no print/warn checkpoint). Detach to abandon the bridge.");
+            cancel_time = GetTickCount64(); // avoid spamming
         }
 
         Sleep(40);

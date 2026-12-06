@@ -96,14 +96,21 @@ pub fn run_script(source: String, app: AppHandle, state: State<'_, AppState>) ->
 pub fn stop_run(run_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let run = {
         let runs = state.runs.lock().map_err(|_| "Run state is unavailable.".to_string())?;
-        runs.get(&run_id).cloned().ok_or_else(|| "That run is no longer active.".to_string())?
+        runs.get(&run_id).cloned()
     };
-    match run.as_ref() {
-        RunControl::Local { job, stopped, .. } => {
+    match run.as_ref().map(|r| r.as_ref()) {
+        Some(RunControl::Local { job, stopped, .. }) => {
             stopped.store(true, Ordering::SeqCst);
             job.terminate().map_err(|error| format!("Could not stop worker: {error}"))
         }
-        RunControl::Remote => crate::executor::stop_remote_run_impl(run_id, state.inner()),
+        Some(RunControl::Remote) => crate::executor::stop_remote_run_impl(run_id, state.inner()),
+        None => {
+            // Remote runs are tracked by the external host; allow stop if a session is active.
+            if crate::executor::has_active_session(state.inner()) {
+                return crate::executor::stop_remote_run_impl(run_id, state.inner());
+            }
+            Err("That run is no longer active.".to_string())
+        }
     }
 }
 
