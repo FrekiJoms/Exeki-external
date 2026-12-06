@@ -48,9 +48,9 @@ namespace {
 // ---------------------------------------------------------------------------
 constexpr size_t kMaxSource = 1024 * 1024;
 constexpr size_t kMaxOutput = 1024 * 1024;
-constexpr size_t kMaxEvents = 2_000;
+constexpr size_t kMaxEvents = 2000;
 constexpr size_t kMaxTextChunk = 64 * 1024;
-constexpr size_t kMaxWrapperOutputLines = 4_000;
+constexpr size_t kMaxWrapperOutputLines = 4000;
 constexpr size_t kMaxArrayRead = 512;
 constexpr size_t kMaxNodeCount = 1u << 20;
 
