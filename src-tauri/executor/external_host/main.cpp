@@ -1157,6 +1157,56 @@ bool read_stack_string(uint64_t thread, std::string& out) {
     return true;
 }
 
+static bool looks_like_table(uint64_t table) {
+    if (!table) return false;
+    uint8_t lsizenode = 0;
+    int32_t sizearray = 0;
+    uint64_t node = 0;
+    uint64_t array = 0;
+    if (!table_header(table, lsizenode, sizearray, node, array)) return false;
+    // Global table is usually a real table; accept readable header.
+    return (node != 0 || array != 0 || sizearray == 0);
+}
+
+static bool probe_state_gt(uint64_t state, uint64_t& gt_out) {
+    gt_out = 0;
+    // Prefer offsets near the known live layout; avoid colliding with confirmed fields.
+    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x90, 0x68, 0x98, 0xA0, 0xA8, 0xB0};
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v) || !v) continue;
+        if (looks_like_table(v)) {
+            gt_out = v;
+            return true;
+        }
+    }
+    // Fallback: any readable pointer-valued field that looks like a table.
+    for (uint64_t off = 0x68; off <= 0x100; off += 8) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v) || !v) continue;
+        if (looks_like_table(v)) {
+            gt_out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool read_state_userdata_ptr_slot(uint64_t state, uint64_t& slot_out) {
+    // Find which slot holds userdata by probing: prefer non-null heap pointer, else first readable zero.
+    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v)) continue;
+        if (v >= 0x10000) { slot_out = state + off; return true; }
+    }
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (read_at(state + off, v) && v == 0) { slot_out = state + off; return true; }
+    }
+    return false;
+}
+
 bool configure_thread_extra_space(uint64_t thread, std::string& error) {
     uint64_t userdata_slot = 0;
     if (!read_state_userdata_ptr_slot(thread, userdata_slot)) {
@@ -1898,81 +1948,6 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
         if (!read_at(candidate, probe)) continue;
         script_context = candidate;
         return true;
-    }
-    return false;
-}
-
-static bool looks_like_table(uint64_t table) {
-    if (!table) return false;
-    uint8_t lsizenode = 0;
-    int32_t sizearray = 0;
-    uint64_t node = 0;
-    uint64_t array = 0;
-    if (!table_header(table, lsizenode, sizearray, node, array)) return false;
-    // Global table is usually a real table; accept readable header.
-    return (node != 0 || array != 0 || sizearray == 0);
-}
-
-static bool probe_state_gt(uint64_t state, uint64_t& gt_out) {
-    gt_out = 0;
-    // Prefer offsets near the known live layout; avoid colliding with confirmed fields.
-    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x90, 0x68, 0x98, 0xA0, 0xA8, 0xB0};
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v) || !v) continue;
-        if (looks_like_table(v)) {
-            gt_out = v;
-            return true;
-        }
-    }
-    // Fallback: any readable pointer-valued field that looks like a table.
-    for (uint64_t off = 0x68; off <= 0x100; off += 8) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v) || !v) continue;
-        if (looks_like_table(v)) {
-            gt_out = v;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool probe_state_userdata(uint64_t state, uint64_t& userdata_out) {
-    userdata_out = 0;
-    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v)) continue;
-        // userdata can be null (meaning not initialized yet) - that's a valid state.
-        // We return the offset's value even if null, but only when the slot is readable.
-        // Prefer a non-null value that looks like a heap pointer.
-        if (v >= 0x10000) {
-            userdata_out = v;
-            return true;
-        }
-    }
-    // All candidates null/readable: report null but success via first readable slot.
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (read_at(state + off, v) && v == 0) {
-            userdata_out = 0;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool read_state_userdata_ptr_slot(uint64_t state, uint64_t& slot_out) {
-    // Find which slot holds userdata by probing: prefer non-null heap pointer, else first readable zero.
-    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v)) continue;
-        if (v >= 0x10000) { slot_out = state + off; return true; }
-    }
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (read_at(state + off, v) && v == 0) { slot_out = state + off; return true; }
     }
     return false;
 }
