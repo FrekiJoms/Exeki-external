@@ -1965,8 +1965,9 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
     return false;
 }
 
-bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t& root) {
+bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t& root, std::string& reason) {
     root = 0;
+    reason.clear();
 
     if (profile.require_bypass) {
         uint8_t current = 0;
@@ -1979,23 +1980,29 @@ bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t
     uint64_t result = 0;
     std::string error;
     if (!g_caller.call(g_get_lua_state, {script_context, g_null_cell, g_null_cell}, result, error)) {
+        reason = "get_lua_state call failed: " + error;
         return false;
     }
-    if (!result) return false;
+    if (!result) {
+        reason = "get_lua_state returned null.";
+        return false;
+    }
 
     uint8_t status = 1;
     uint64_t global = 0;
     uint64_t stack = 0;
     uint64_t top = 0;
     uint64_t gt = 0;
-    if (!read_at(result + kStateStatus, status) || status != LUA_OK) return false;
-    if (!read_at(result + kStateGlobal, global) || !global) return false;
-    if (!read_at(result + kStateStack, stack) || !stack) return false;
-    if (!read_at(result + kStateTop, top) || top < stack) return false;
-    if (!probe_state_gt(result, gt) || !gt) return false;
+    if (!read_at(result + kStateStatus, status)) { reason = "could not read lua_State.status"; return false; }
+    if (status != LUA_OK) { reason = "lua_State.status is not LUA_OK (" + std::to_string(static_cast<unsigned>(status)) + ")"; return false; }
+    if (!read_at(result + kStateGlobal, global) || !global) { reason = "could not read lua_State.global"; return false; }
+    if (!read_at(result + kStateStack, stack) || !stack) { reason = "could not read lua_State.stack"; return false; }
+    if (!read_at(result + kStateTop, top)) { reason = "could not read lua_State.top"; return false; }
+    if (top < stack) { reason = "lua_State.top < stack"; return false; }
+    if (!probe_state_gt(result, gt) || !gt) { reason = "could not locate lua_State.gt (probe failed)"; return false; }
 
     uint8_t probe = 0;
-    if (!read_at(gt, probe)) return false;
+    if (!read_at(gt, probe)) { reason = "lua_State.gt was unreadable"; return false; }
 
     root = result;
     return true;
@@ -2010,7 +2017,8 @@ void warmup_worker(const Profile profile) {
         if (find_script_context_from_profile(profile, script_context)) {
             g_script_context = script_context;
             uint64_t root = 0;
-            if (locate_root_state(profile, script_context, root)) {
+            std::string locate_reason;
+            if (locate_root_state(profile, script_context, root, locate_reason)) {
                 uint64_t gt = 0;
                 if (probe_state_gt(root, gt) && gt) {
                     g_root = root;
@@ -2021,9 +2029,9 @@ void warmup_worker(const Profile profile) {
                                 script_context, g_base);
                     return;
                 }
-                last_error = "The Roblox Lua state has no global table.";
+                last_error = "The Roblox Lua state has no global table (gt probe failed after root validation).";
             } else {
-                last_error = "ScriptContext was found, but its Lua state is not ready yet. Join a game and try again.";
+                last_error = "ScriptContext was found, but Lua state not ready: " + (locate_reason.empty() ? "unknown reason" : locate_reason) + ". Join a game and try again.";
             }
         }
 
