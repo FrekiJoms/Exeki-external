@@ -201,14 +201,22 @@ fn resource_or_dev(app: &AppHandle, rel: &str, dev: &str) -> Result<PathBuf, Str
 
 fn profile_expected_version(profile: &PathBuf) -> Option<String> {
     let text = std::fs::read_to_string(profile).ok()?;
-    let needle = "\"client_version\"";
-    let pos = text.find(needle)?;
-    let rest = &text[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let quoted = after.strip_prefix('"')?;
-    let end = quoted.find('"')?;
-    Some(quoted[..end].to_string())
+    // `client_version` is the version-... directory name. `client` is a display
+    // string, so only accept it when it actually carries a version-... token.
+    for key in ["client_version", "client"] {
+        let needle = format!("\"{key}\"");
+        let Some(pos) = text.find(&needle) else { continue };
+        let rest = &text[pos + needle.len()..];
+        let Some(colon) = rest.find(':') else { continue };
+        let after = rest[colon + 1..].trim_start();
+        let Some(quoted) = after.strip_prefix('"') else { continue };
+        let Some(end) = quoted.find('"') else { continue };
+        let value = &quoted[..end];
+        if value.starts_with("version-") {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 fn parse_json_string_field(line: &str, key: &str) -> Option<String> {

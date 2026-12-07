@@ -131,6 +131,7 @@ HANDLE g_process = nullptr;
 HANDLE g_thread_process = nullptr;
 DWORD g_pid = 0;
 uint64_t g_base = 0;
+uint64_t g_module_size = 0;
 std::vector<exeki::RemoteModule> g_modules;
 std::vector<DWORD> g_thread_candidates;
 
@@ -174,6 +175,9 @@ struct Profile {
     uint64_t whjs_vtable = 0;
     uint64_t task_scheduler = 0;
     uint64_t luau_execute = 0;
+    uint64_t lua_resume = 0;
+    uint64_t luau_load = 0;
+    uint64_t lua_newthread = 0;
     uint32_t require_bypass = 0;
     uint32_t to_resume = 0;
     uint32_t job_script_context = 0;
@@ -222,6 +226,9 @@ bool load_profile(const std::string& path, Profile& profile) {
     if (json_offset(text, "whjs_vtable", "whjsVtable", value)) profile.whjs_vtable = value;
     if (json_offset(text, "task_scheduler", "taskScheduler", value)) profile.task_scheduler = value;
     if (json_offset(text, "luau_execute", "luauExecute", value)) profile.luau_execute = value;
+    if (json_offset(text, "lua_resume", "luaResume", value)) profile.lua_resume = value;
+    if (json_offset(text, "luau_load", "luauLoad", value)) profile.luau_load = value;
+    if (json_offset(text, "lua_newthread", "luaNewthread", value)) profile.lua_newthread = value;
     if (json_offset(text, "require_bypass", "requireBypass", value)) profile.require_bypass = static_cast<uint32_t>(value);
     if (json_offset(text, "to_resume", "toResume", value)) profile.to_resume = static_cast<uint32_t>(value);
     if (json_offset(text, "job_script_context", "jobScriptContext", value)) profile.job_script_context = static_cast<uint32_t>(value);
@@ -454,7 +461,13 @@ std::vector<SectionInfo> executable_sections() {
     for (size_t index = 0; index < count; ++index) {
         IMAGE_SECTION_HEADER header{};
         if (!read_mem(section_address + index * sizeof(header), &header, sizeof(header))) break;
-        if (!(header.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        char name[9]{};
+        std::memcpy(name, header.Name, 8);
+        const bool is_text = _stricmp(name, ".text") == 0;
+        // Hyperion clears the execute flag on the on-disk image; include .text by
+        // name so the scan still covers the code section if the live headers are
+        // similarly stripped.
+        if (!(header.Characteristics & IMAGE_SCN_MEM_EXECUTE) && !is_text) continue;
         SectionInfo info;
         info.base = g_base + header.VirtualAddress;
         info.size = header.Misc.VirtualSize ? header.Misc.VirtualSize : header.SizeOfRawData;
@@ -478,29 +491,108 @@ bool match_pattern(const uint8_t* data, const Pattern& pattern) {
     return true;
 }
 
-uint64_t scan_pattern(const Pattern& pattern) {
+struct ScanStats {
+    uint64_t readable = 0;
+    uint64_t total = 0;
+};
+
+bool readable_protection(DWORD protect) {
+    if (protect & PAGE_GUARD) return false;
+    switch (protect & 0xFF) {
+        case PAGE_READONLY:
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Scans one readable block and keeps the trailing overlap so a match that
+// straddles two blocks is still found. Returns the remote address on a hit.
+uint64_t scan_block(const uint8_t* data, size_t size, uint64_t address, std::vector<uint8_t>& carry,
+                    const Pattern& pattern) {
+    if (!size) return 0;
+
+    const size_t carry_size = carry.size();
+    std::vector<uint8_t> buffer;
+    buffer.reserve(carry_size + size);
+    buffer.insert(buffer.end(), carry.begin(), carry.end());
+    buffer.insert(buffer.end(), data, data + size);
+
+    if (buffer.size() >= pattern.bytes.size()) {
+        const size_t last = buffer.size() - pattern.bytes.size();
+        for (size_t index = 0; index <= last; ++index) {
+            if (pattern.mask[0] && buffer[index] != pattern.bytes[0]) continue;
+            if (match_pattern(buffer.data() + index, pattern)) {
+                return address - carry_size + index;
+            }
+        }
+    }
+
+    const size_t keep = std::min(pattern.bytes.size() - 1, buffer.size());
+    carry.assign(buffer.end() - static_cast<std::ptrdiff_t>(keep), buffer.end());
+    return 0;
+}
+
+uint64_t scan_pattern(const Pattern& pattern, ScanStats& stats) {
     if (pattern.bytes.empty()) return 0;
-    const size_t chunk_size = 16 * 1024 * 1024;
-    const size_t overlap = pattern.bytes.size() - 1;
-    std::vector<uint8_t> buffer(chunk_size + overlap);
+
+    const size_t chunk_size = 64 * 1024;
+    const size_t page_size = 0x1000;
 
     for (const SectionInfo& section : executable_sections()) {
-        uint64_t offset = 0;
-        while (offset < section.size) {
-            const size_t span = static_cast<size_t>(std::min<uint64_t>(chunk_size + overlap, section.size - offset));
-            if (span < pattern.bytes.size()) break;
-            if (!read_mem(section.base + offset, buffer.data(), span)) break;
+        stats.total += section.size;
+        std::vector<uint8_t> carry;
+        carry.reserve(pattern.bytes.size() - 1);
 
-            const size_t last = span - pattern.bytes.size();
-            for (size_t index = 0; index <= last; ++index) {
-                if (pattern.mask[0] && buffer[index] != pattern.bytes[0]) continue;
-                if (match_pattern(buffer.data() + index, pattern)) {
-                    return section.base + offset + index;
-                }
+        uint64_t cursor = section.base;
+        const uint64_t end = section.base + section.size;
+        while (cursor < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQueryEx(g_process, reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) break;
+            const uint64_t region_base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+            const uint64_t region_end = std::min<uint64_t>(region_base + mbi.RegionSize, end);
+            if (region_end <= cursor) break;
+
+            if (mbi.State != MEM_COMMIT || !readable_protection(mbi.Protect)) {
+                carry.clear();
+                cursor = region_end;
+                continue;
             }
 
-            if (span < chunk_size + overlap) break;
-            offset += chunk_size;
+            for (uint64_t address = cursor; address < region_end;) {
+                const size_t span = static_cast<size_t>(std::min<uint64_t>(chunk_size, region_end - address));
+                std::vector<uint8_t> buffer(span);
+                if (read_mem(address, buffer.data(), span)) {
+                    stats.readable += span;
+                    if (const uint64_t hit = scan_block(buffer.data(), buffer.size(), address, carry, pattern)) {
+                        return hit;
+                    }
+                } else {
+                    // Hyperion can flip a page inside an otherwise readable
+                    // region. Fall back to single pages instead of dropping the
+                    // whole section.
+                    carry.clear();
+                    for (uint64_t page = address; page < address + span; page += page_size) {
+                        const size_t page_span = static_cast<size_t>(std::min<uint64_t>(page_size, address + span - page));
+                        std::vector<uint8_t> page_buffer(page_span);
+                        if (read_mem(page, page_buffer.data(), page_span)) {
+                            stats.readable += page_span;
+                            if (const uint64_t hit = scan_block(page_buffer.data(), page_buffer.size(), page, carry, pattern)) {
+                                return hit;
+                            }
+                        } else {
+                            carry.clear();
+                        }
+                    }
+                }
+                address += span;
+            }
+            cursor = region_end;
         }
     }
     return 0;
@@ -1520,18 +1612,46 @@ void run_worker(std::shared_ptr<RunJob> job) {
 // Startup
 // ---------------------------------------------------------------------------
 bool resolve_signature(const char* name, const std::vector<const char*>& patterns, uint64_t& out, std::string& error) {
+    uint64_t readable = 0;
+    uint64_t total = 0;
     for (const char* text : patterns) {
         Pattern pattern;
         if (!parse_pattern(text, pattern)) continue;
-        out = scan_pattern(pattern);
+        ScanStats stats;
+        out = scan_pattern(pattern, stats);
+        readable = std::max(readable, stats.readable);
+        total = std::max(total, stats.total);
         if (out) return true;
     }
-    error = std::string("Could not find ") + name + " in RobloxPlayerBeta.exe. Refresh the signatures for this client version.";
+
+    error = std::string("Could not find ") + name + " in RobloxPlayerBeta.exe.";
+    if (total) {
+        error += " Read " + std::to_string(readable) + " of " + std::to_string(total) + " executable bytes.";
+        if (readable < total) {
+            error += " Hyperion page protection blocked the rest; add the function RVA to the profile or attach after the client has decrypted its code pages.";
+        }
+    }
+    error += " Refresh the signatures for this client version.";
     return false;
 }
 
 bool resolve_signature(const char* name, const char* text, uint64_t& out, std::string& error) {
     return resolve_signature(name, std::vector<const char*>{text}, out, error);
+}
+
+// A non-zero profile RVA bypasses signature scanning. Zero means "unset", so a
+// real RVA of zero (impossible for a module entry point) is never mistaken for
+// a configured value.
+bool use_profile_rva(const char* name, uint64_t rva, uint64_t& out, bool& used, std::string& error) {
+    used = false;
+    if (!rva) return true;
+    used = true;
+    if (rva >= g_module_size) {
+        error = std::string("The profile RVA for ") + name + " is outside RobloxPlayerBeta.exe.";
+        return false;
+    }
+    out = g_base + rva;
+    return true;
 }
 
 bool initialize_process(const Profile& profile, std::string& error) {
@@ -1551,6 +1671,7 @@ bool initialize_process(const Profile& profile, std::string& error) {
         return false;
     }
     g_base = roblox->base;
+    g_module_size = roblox->size;
 
     if (!read_mem(g_base + profile.opcode_table, g_opcode_lookup, sizeof(g_opcode_lookup))) {
         error = "Could not read the Roblox opcode lookup table.";
@@ -1589,13 +1710,25 @@ bool initialize_process(const Profile& profile, std::string& error) {
     if (!profile.sig_luau_load.empty()) { load_sigs.insert(load_sigs.begin(), profile.sig_luau_load.c_str()); }
     if (!profile.sig_luae_newthread.empty()) { newthread_sigs.insert(newthread_sigs.begin(), profile.sig_luae_newthread.c_str()); }
 
-    if (!resolve_signature("Luau::lua_resume", resume_sigs, g_lua_resume, error)) {
+    bool used_profile_rva = false;
+    if (!use_profile_rva("Luau::lua_resume", profile.lua_resume, g_lua_resume, used_profile_rva, error)) {
         return false;
     }
-    if (!resolve_signature("Luau::luau_load", load_sigs, g_luau_load, error)) {
+    if (!used_profile_rva && !resolve_signature("Luau::lua_resume", resume_sigs, g_lua_resume, error)) {
         return false;
     }
-    if (!resolve_signature("luaE_newthread", newthread_sigs, g_newthread, error)) {
+
+    if (!use_profile_rva("Luau::luau_load", profile.luau_load, g_luau_load, used_profile_rva, error)) {
+        return false;
+    }
+    if (!used_profile_rva && !resolve_signature("Luau::luau_load", load_sigs, g_luau_load, error)) {
+        return false;
+    }
+
+    if (!use_profile_rva("luaE_newthread", profile.lua_newthread, g_newthread, used_profile_rva, error)) {
+        return false;
+    }
+    if (!used_profile_rva && !resolve_signature("luaE_newthread", newthread_sigs, g_newthread, error)) {
         return false;
     }
 
