@@ -9,7 +9,6 @@ use tauri::Manager;
 pub struct AppState {
     pub database: Mutex<rusqlite::Connection>,
     pub workspace: Mutex<Option<std::path::PathBuf>>,
-    pub runs: std::sync::Arc<Mutex<std::collections::HashMap<String, std::sync::Arc<runtime::RunControl>>>>,
     pub remote: std::sync::Arc<Mutex<Option<std::sync::Arc<executor::RemoteSession>>>>,
 }
 
@@ -24,7 +23,6 @@ pub fn run() {
             app.manage(AppState {
                 database: Mutex::new(connection),
                 workspace: Mutex::new(None),
-                runs: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
                 remote: std::sync::Arc::new(Mutex::new(None)),
             });
             Ok(())
