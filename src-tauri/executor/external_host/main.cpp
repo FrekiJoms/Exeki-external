@@ -1979,8 +1979,9 @@ bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t
 
     uint64_t result = 0;
     std::string error;
+    // 0.749 getLuaState(this, &stateType, &identity) returns lua_State* in rax.
     if (!g_caller.call(g_get_lua_state, {script_context, g_null_cell, g_null_cell}, result, error)) {
-        reason = "get_lua_state call failed: " + error;
+        reason = "get_lua_state call failed: " + error + " (RVA 0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)(g_get_lua_state - g_base)); return std::string(b);}() + ")";
         return false;
     }
     if (!result) {

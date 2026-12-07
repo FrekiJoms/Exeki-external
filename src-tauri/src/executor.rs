@@ -7,6 +7,8 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Clone, Serialize)]
@@ -338,14 +340,20 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         }
     }
 
-    let mut child = Command::new(&helper)
-        .arg("--pid")
+    let mut cmd = Command::new(&helper);
+    cmd.arg("--pid")
         .arg(pid.to_string())
         .arg("--profile")
         .arg(&profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start the external bridge: {e}"))?;
 
