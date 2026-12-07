@@ -79,8 +79,9 @@ constexpr uint64_t kStateBaseCi = 0x70;
 constexpr uint64_t kGlobalGCthreshold = 0x00;
 constexpr uint64_t kGlobalGcStop = 0x45; // byte flag toggled by GC pause path
 constexpr uint64_t kGlobalMainThread = 0x70; // confirmed by lua_pushthread
-constexpr uint64_t kGlobalCb = 0x4D0; // vendored base; live callback block shifted (see userthread probe)
-constexpr uint64_t kCallbackUserthread = 0x20;
+// 0.749: lua_newthread calls global+0x698 as userthread(L, L1) (live-confirmed).
+constexpr uint64_t kGlobalCb = 0x698;
+constexpr uint64_t kCallbackUserthread = 0x00;
 
 constexpr uint64_t kTableLsizenode = 0x04;
 constexpr uint64_t kTableSizearray = 0x08;
@@ -857,31 +858,43 @@ public:
     }
 
     bool create_thread(uint64_t& thread, uint64_t& anchor, std::string& error) {
-        CallData data{};
-        data.fn = g_newthread;
-        data.args[0] = g_root;
-        data.context = context_page_;
-        data.nt_continue = g_nt_continue;
+        // Read root top before the call so we can locate a thread pushed by lua_newthread.
+        uint64_t old_top = 0;
+        if (!read_at(g_root + kStateTop, old_top) || !old_top) {
+            error = "Could not read the root Lua top.";
+            return false;
+        }
 
         uint64_t result = 0;
-        ExecOutcome outcome = execute(stub_page_ + 0x200, 0x200, 0x300, data, result, error, kCallTimeoutMs);
-        if (outcome == ExecOutcome::NoThread) {
-            outcome = execute(stub_page_ + 0x300, 0x300, 0x300, data, result, error, kCallTimeoutMs);
-        }
-        if (outcome != ExecOutcome::Success) return false;
-
-        if (!result) {
-            error = "Roblox returned a null Lua thread.";
+        if (!call(g_newthread, {g_root}, result, error, kCallTimeoutMs)) {
             return false;
         }
-        thread = result;
 
-        CallData observed{};
-        if (!read_mem(data_page_, &observed, sizeof(observed))) {
-            error = "Could not read the remote call result.";
+        // Some builds return the new thread in rax; 0.749's lua_newthread pushes it onto
+        // root->top and may return a status instead. Prefer a pushed thread TValue.
+        thread = 0;
+        anchor = old_top;
+        uint64_t new_top = 0;
+        if (read_at(g_root + kStateTop, new_top) && new_top >= old_top + sizeof(RemoteTValue)) {
+            RemoteTValue v{};
+            if (read_mem(new_top - sizeof(RemoteTValue), &v, sizeof(v)) && v.tt == LUA_TTHREAD && v.value) {
+                thread = v.value;
+                anchor = new_top - sizeof(RemoteTValue);
+            }
+        }
+
+        if (!thread) {
+            // Fallback: function returned the thread pointer directly.
+            if (result > 0x10000) {
+                thread = result;
+                // No stack push observed; keep anchor at old_top.
+            }
+        }
+
+        if (!thread) {
+            error = "Roblox lua_newthread did not return a thread.";
             return false;
         }
-        anchor = observed.anchor;
         return true;
     }
 
