@@ -59,18 +59,27 @@ constexpr DWORD kWarmupDeadlineMs = 60000;
 constexpr DWORD kMaxRunMs = 30000; // cooperative: script may keep running in-game if it never yields/checks
 
 // ---------------------------------------------------------------------------
-// Roblox / Luau layout offsets (Roblox 0.749, vendored Luau).
+// Roblox / Luau layout offsets (Roblox 0.749, live-confirmed from 23236).
+// The vendored lstate.h layout does not match this build; these constants were
+// derived from live disassembly (checkstack/resume/pushthread/f_call).
 // ---------------------------------------------------------------------------
 constexpr uint64_t kStateStatus = 0x03;
-constexpr uint64_t kStateGlobal = 0x20;
-constexpr uint64_t kStateCi = 0x30;
-constexpr uint64_t kStateTop = 0x38;
-constexpr uint64_t kStateBase = 0x40;
-constexpr uint64_t kStateStack = 0x48;
-constexpr uint64_t kStateGt = 0x58;
-constexpr uint64_t kStateUserdata = 0x68;
+constexpr uint64_t kStateIsActive = 0x06;
+constexpr uint64_t kStateNccalls = 0x18;     // uint16
+constexpr uint64_t kStateBaseCcalls = 0x1A;  // uint16
+constexpr uint64_t kStateCi = 0x38;
+constexpr uint64_t kStateStackLast = 0x40;
+constexpr uint64_t kStateGlobal = 0x48;
+constexpr uint64_t kStateStack = 0x50;
+constexpr uint64_t kStateBase = 0x58;
+constexpr uint64_t kStateTop = 0x60;
+constexpr uint64_t kStateBaseCi = 0x70;
 
-constexpr uint64_t kGlobalCb = 0x4D0;
+// Global-state offsets (live-confirmed where noted).
+constexpr uint64_t kGlobalGCthreshold = 0x00;
+constexpr uint64_t kGlobalGcStop = 0x45; // byte flag toggled by GC pause path
+constexpr uint64_t kGlobalMainThread = 0x70; // confirmed by lua_pushthread
+constexpr uint64_t kGlobalCb = 0x4D0; // vendored base; live callback block shifted (see userthread probe)
 constexpr uint64_t kCallbackUserthread = 0x20;
 
 constexpr uint64_t kTableLsizenode = 0x04;
@@ -143,6 +152,8 @@ uint64_t g_get_lua_state = 0;
 uint64_t g_newthread = 0;   // luaE_newthread
 uint64_t g_luau_load = 0;
 uint64_t g_lua_resume = 0;
+uint64_t g_load_context_run = 0;
+uint64_t g_luaD_rawrunprotected = 0;
 uint64_t g_nt_continue = 0;
 
 uint8_t g_opcode_lookup[256] = {};
@@ -178,6 +189,8 @@ struct Profile {
     uint64_t lua_resume = 0;
     uint64_t luau_load = 0;
     uint64_t lua_newthread = 0;
+    uint64_t load_context_run = 0;      // 0.749: LoadContext::run (no standalone luau_load)
+    uint64_t luaD_rawrunprotected = 0;  // 0.749: luaD_rawrunprotected
     uint32_t require_bypass = 0;
     uint32_t to_resume = 0;
     uint32_t job_script_context = 0;
@@ -229,6 +242,9 @@ bool load_profile(const std::string& path, Profile& profile) {
     if (json_offset(text, "lua_resume", "luaResume", value)) profile.lua_resume = value;
     if (json_offset(text, "luau_load", "luauLoad", value)) profile.luau_load = value;
     if (json_offset(text, "lua_newthread", "luaNewthread", value)) profile.lua_newthread = value;
+    if (json_offset(text, "load_context_run", "loadContextRun", value)) profile.load_context_run = value;
+    if (json_offset(text, "luaD_rawrunprotected", "luaDRawrunprotected", value)) profile.luaD_rawrunprotected = value;
+    if (json_offset(text, "luad_rawrunprotected", "luadRawrunprotected", value)) profile.luaD_rawrunprotected = value;
     if (json_offset(text, "require_bypass", "requireBypass", value)) profile.require_bypass = static_cast<uint32_t>(value);
     if (json_offset(text, "to_resume", "toResume", value)) profile.to_resume = static_cast<uint32_t>(value);
     if (json_offset(text, "job_script_context", "jobScriptContext", value)) profile.job_script_context = static_cast<uint32_t>(value);
@@ -945,26 +961,26 @@ private:
         code.insert(code.end(), {0x48, 0x83, 0xEC, 0x68});
         // mov [rsp+0x40], rcx
         code.insert(code.end(), {0x48, 0x89, 0x4C, 0x24, 0x40});
-        // mov rax, [rcx] ; mov rcx, [rcx+0x10] ; call rax
+        // mov rax, [rcx] ; mov rcx, [rcx+0x10] ; call rax  (lua_newthread(root))
         code.insert(code.end(), {0x48, 0x8B, 0x01, 0x48, 0x8B, 0x49, 0x10, 0xFF, 0xD0});
         // mov rsi, [rsp+0x40]
         code.insert(code.end(), {0x48, 0x8B, 0x74, 0x24, 0x40});
-        // mov rcx, [rsi+0x10]
+        // mov rcx, [rsi+0x10]          ; root thread
         code.insert(code.end(), {0x48, 0x8B, 0x4E, 0x10});
-        // mov rdx, [rcx+0x38]
-        code.insert(code.end(), {0x48, 0x8B, 0x51, 0x38});
-        // mov [rsi+0x68], rdx
+        // mov rdx, [rcx+0x60]          ; root->top (live 0.749 offset)
+        code.insert(code.end(), {0x48, 0x8B, 0x51, 0x60});
+        // mov [rsi+0x68], rdx          ; save anchor
         code.insert(code.end(), {0x48, 0x89, 0x56, 0x68});
-        // mov [rdx], rax
+        // mov [rdx], rax               ; push new thread TValue.value
         code.insert(code.end(), {0x48, 0x89, 0x02});
-        // mov dword ptr [rdx+8], 0
+        // mov dword ptr [rdx+8], 0     ; TValue.extra
         code.insert(code.end(), {0xC7, 0x42, 0x08, 0x00, 0x00, 0x00, 0x00});
         // mov byte ptr [rdx+0xC], LUA_TTHREAD
         code.insert(code.end(), {0xC6, 0x42, 0x0C, static_cast<uint8_t>(LUA_TTHREAD)});
         // add rdx, 0x10
         code.insert(code.end(), {0x48, 0x83, 0xC2, 0x10});
-        // mov [rcx+0x38], rdx
-        code.insert(code.end(), {0x48, 0x89, 0x51, 0x38});
+        // mov [rcx+0x60], rdx          ; root->top = top + 1
+        code.insert(code.end(), {0x48, 0x89, 0x51, 0x60});
         // mov [rsi+8], rax
         code.insert(code.end(), {0x48, 0x89, 0x46, 0x08});
         // mov qword ptr [rsi+0x50], 1
@@ -1142,31 +1158,39 @@ bool read_stack_string(uint64_t thread, std::string& out) {
 }
 
 bool configure_thread_extra_space(uint64_t thread, std::string& error) {
+    uint64_t userdata_slot = 0;
+    if (!read_state_userdata_ptr_slot(thread, userdata_slot)) {
+        error = "Could not locate the new Lua thread userdata slot.";
+        return false;
+    }
     uint64_t userdata = 0;
-    if (!read_at(thread + kStateUserdata, userdata)) {
-        error = "Could not read the new Lua thread.";
+    if (!read_at(userdata_slot, userdata)) {
+        error = "Could not read the new Lua thread userdata.";
         return false;
     }
 
+    uint64_t root_userdata_slot = 0;
     uint64_t root_userdata = 0;
-    if (!read_at(g_root + kStateUserdata, root_userdata)) {
-        error = "Could not read the root Lua thread.";
-        return false;
+    if (read_state_userdata_ptr_slot(g_root, root_userdata_slot)) {
+        read_at(root_userdata_slot, root_userdata);
+    }
+    if (!root_userdata) {
+        // best-effort: root may still be valid even if we can't identify userdata
+        root_userdata = 0;
     }
 
     if (!userdata) {
+        // Best-effort: try the known userthread callback if the global cb layout matches.
         uint64_t callback = 0;
         uint64_t global = 0;
-        if (!read_at(g_root + kStateGlobal, global) || !read_at(global + kGlobalCb + kCallbackUserthread, callback)) {
-            error = "Could not read Roblox's userthread callback.";
-            return false;
+        if (read_at(g_root + kStateGlobal, global) && global) {
+            read_at(global + kGlobalCb + kCallbackUserthread, callback);
         }
-
         if (callback) {
             uint64_t ignored = 0;
             std::string call_error;
             g_caller.call(callback, {g_root, thread}, ignored, call_error);
-            read_at(thread + kStateUserdata, userdata);
+            read_at(userdata_slot, userdata);
         }
 
         if (!userdata) {
@@ -1199,7 +1223,7 @@ bool configure_thread_extra_space(uint64_t thread, std::string& error) {
             if (!write_mem(block + kExtraShared, &shared, sizeof(shared)) ||
                 !write_mem(block + kExtraCapabilities, &capabilities, sizeof(capabilities)) ||
                 !write_mem(block + kExtraIdentity, &identity, sizeof(identity)) ||
-                !write_mem(thread + kStateUserdata, &block, sizeof(block))) {
+                !write_mem(userdata_slot, &block, sizeof(block))) {
                 error = "Could not install the Roblox extra-space block.";
                 return false;
             }
@@ -1487,10 +1511,88 @@ void run_worker(std::shared_ptr<RunJob> job) {
     }
 
     uint64_t load_status = 0;
-    const bool loaded = g_caller.call(g_luau_load,
-                                      {thread, buffer, buffer + chunk_name.size() + 1, bytecode.size(), 0},
-                                      load_status, error, kCallTimeoutMs);
-    exeki::remote_free(g_process, buffer, alloc_error);
+    bool loaded = false;
+    if (g_load_context_run && g_luaD_rawrunprotected) {
+        // 0.749: no standalone luau_load export; replicate luau_load by running
+        // LoadContext::run under luaD_rawrunprotected with GC paused.
+        struct RemoteLoadContext {
+            uint64_t strings_data = 0;
+            uint64_t strings_size = 0;
+            uint64_t strings_cap = 0;
+            uint64_t protos_data = 0;
+            uint64_t protos_size = 0;
+            uint64_t protos_cap = 0;
+            uint64_t chunkname = 0;
+            uint64_t data = 0;
+            uint64_t size = 0;
+            uint32_t env = 0;
+            int32_t result = 1; // non-zero = error until LoadContext::run sets it
+        } ctx{};
+        ctx.chunkname = buffer;
+        ctx.data = buffer + chunk_name.size() + 1;
+        ctx.size = bytecode.size();
+        ctx.env = 0;
+        ctx.result = 1;
+
+        std::string ctx_error;
+        const uint64_t ctx_addr = exeki::remote_alloc(g_process, sizeof(ctx), PAGE_READWRITE, ctx_error);
+        if (!ctx_addr) {
+            exeki::remote_free(g_process, buffer, alloc_error);
+            emit_run_event(job->id, "runtime_error", "Could not allocate the remote load context: " + ctx_error);
+            finish("completed");
+            return;
+        }
+        if (!write_mem(ctx_addr, &ctx, sizeof(ctx))) {
+            exeki::remote_free(g_process, ctx_addr, ctx_error);
+            exeki::remote_free(g_process, buffer, alloc_error);
+            emit_run_event(job->id, "runtime_error", "Could not write the remote load context.");
+            finish("completed");
+            return;
+        }
+
+        uint64_t global = 0;
+        uint64_t old_gc_threshold = 0;
+        uint8_t old_gc_stop = 0;
+        bool gc_paused = false;
+        if (read_at(thread + kStateGlobal, global) && global) {
+            if (read_at(global + kGlobalGCthreshold, old_gc_threshold) &&
+                read_mem(global + kGlobalGcStop, &old_gc_stop, sizeof(old_gc_stop))) {
+                const uint64_t paused_threshold = ~static_cast<uint64_t>(0);
+                const uint8_t paused_gc_stop = 1;
+                gc_paused = write_mem(global + kGlobalGCthreshold, &paused_threshold, sizeof(paused_threshold)) &&
+                            write_mem(global + kGlobalGcStop, &paused_gc_stop, sizeof(paused_gc_stop));
+            }
+        }
+
+        uint64_t raw_status = 0;
+        loaded = g_caller.call(g_luaD_rawrunprotected, {thread, g_load_context_run, ctx_addr}, raw_status, error, kCallTimeoutMs);
+
+        if (gc_paused && global) {
+            // Best-effort restore; do not mask the load result.
+            write_mem(global + kGlobalGCthreshold, &old_gc_threshold, sizeof(old_gc_threshold));
+            write_mem(global + kGlobalGcStop, &old_gc_stop, sizeof(old_gc_stop));
+        }
+
+        RemoteLoadContext out_ctx{};
+        if (loaded && read_mem(ctx_addr, &out_ctx, sizeof(out_ctx))) {
+            // luaD_rawrunprotected returns 0 on OK; LoadContext::run stores loadsafe() result in ctx.result.
+            if (raw_status != LUA_OK) {
+                load_status = raw_status;
+            } else {
+                load_status = static_cast<uint64_t>(static_cast<int64_t>(out_ctx.result));
+            }
+        } else if (loaded) {
+            load_status = raw_status;
+        }
+
+        exeki::remote_free(g_process, ctx_addr, ctx_error);
+        exeki::remote_free(g_process, buffer, alloc_error);
+    } else {
+        loaded = g_caller.call(g_luau_load,
+                               {thread, buffer, buffer + chunk_name.size() + 1, bytecode.size(), 0},
+                               load_status, error, kCallTimeoutMs);
+        exeki::remote_free(g_process, buffer, alloc_error);
+    }
 
     if (!loaded) {
         emit_run_event(job->id, "runtime_error", "luau_load failed: " + error);
@@ -1718,11 +1820,26 @@ bool initialize_process(const Profile& profile, std::string& error) {
         return false;
     }
 
-    if (!use_profile_rva("Luau::luau_load", profile.luau_load, g_luau_load, used_profile_rva, error)) {
+    // 0.749+ path: no standalone luau_load; load via luaD_rawrunprotected + LoadContext::run.
+    bool used_load_run = false;
+    bool used_rawrun = false;
+    if (!use_profile_rva("LoadContext::run", profile.load_context_run, g_load_context_run, used_load_run, error)) {
         return false;
     }
-    if (!used_profile_rva && !resolve_signature("Luau::luau_load", load_sigs, g_luau_load, error)) {
+    if (!use_profile_rva("luaD_rawrunprotected", profile.luaD_rawrunprotected, g_luaD_rawrunprotected, used_rawrun, error)) {
         return false;
+    }
+
+    if (!used_load_run || !used_rawrun) {
+        // Fallback: legacy standalone luau_load signature/profile RVA.
+        if (!use_profile_rva("Luau::luau_load", profile.luau_load, g_luau_load, used_profile_rva, error)) {
+            return false;
+        }
+        if (!used_profile_rva && !resolve_signature("Luau::luau_load", load_sigs, g_luau_load, error)) {
+            if (!(g_load_context_run && g_luaD_rawrunprotected)) return false;
+            // rawrunprotected path is available; ignore luau_load resolution failure.
+            error.clear();
+        }
     }
 
     if (!use_profile_rva("luaE_newthread", profile.lua_newthread, g_newthread, used_profile_rva, error)) {
@@ -1785,6 +1902,81 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
     return false;
 }
 
+static bool looks_like_table(uint64_t table) {
+    if (!table) return false;
+    uint8_t lsizenode = 0;
+    int32_t sizearray = 0;
+    uint64_t node = 0;
+    uint64_t array = 0;
+    if (!table_header(table, lsizenode, sizearray, node, array)) return false;
+    // Global table is usually a real table; accept readable header.
+    return (node != 0 || array != 0 || sizearray == 0);
+}
+
+static bool probe_state_gt(uint64_t state, uint64_t& gt_out) {
+    gt_out = 0;
+    // Prefer offsets near the known live layout; avoid colliding with confirmed fields.
+    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x90, 0x68, 0x98, 0xA0, 0xA8, 0xB0};
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v) || !v) continue;
+        if (looks_like_table(v)) {
+            gt_out = v;
+            return true;
+        }
+    }
+    // Fallback: any readable pointer-valued field that looks like a table.
+    for (uint64_t off = 0x68; off <= 0x100; off += 8) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v) || !v) continue;
+        if (looks_like_table(v)) {
+            gt_out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool probe_state_userdata(uint64_t state, uint64_t& userdata_out) {
+    userdata_out = 0;
+    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v)) continue;
+        // userdata can be null (meaning not initialized yet) - that's a valid state.
+        // We return the offset's value even if null, but only when the slot is readable.
+        // Prefer a non-null value that looks like a heap pointer.
+        if (v >= 0x10000) {
+            userdata_out = v;
+            return true;
+        }
+    }
+    // All candidates null/readable: report null but success via first readable slot.
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (read_at(state + off, v) && v == 0) {
+            userdata_out = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool read_state_userdata_ptr_slot(uint64_t state, uint64_t& slot_out) {
+    // Find which slot holds userdata by probing: prefer non-null heap pointer, else first readable zero.
+    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (!read_at(state + off, v)) continue;
+        if (v >= 0x10000) { slot_out = state + off; return true; }
+    }
+    for (uint64_t off : candidates) {
+        uint64_t v = 0;
+        if (read_at(state + off, v) && v == 0) { slot_out = state + off; return true; }
+    }
+    return false;
+}
+
 bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t& root) {
     root = 0;
 
@@ -1812,7 +2004,7 @@ bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t
     if (!read_at(result + kStateGlobal, global) || !global) return false;
     if (!read_at(result + kStateStack, stack) || !stack) return false;
     if (!read_at(result + kStateTop, top) || top < stack) return false;
-    if (!read_at(result + kStateGt, gt) || !gt) return false;
+    if (!probe_state_gt(result, gt) || !gt) return false;
 
     uint8_t probe = 0;
     if (!read_at(gt, probe)) return false;
@@ -1832,7 +2024,7 @@ void warmup_worker(const Profile profile) {
             uint64_t root = 0;
             if (locate_root_state(profile, script_context, root)) {
                 uint64_t gt = 0;
-                if (read_at(root + kStateGt, gt) && gt) {
+                if (probe_state_gt(root, gt) && gt) {
                     g_root = root;
                     g_gt = gt;
                     g_ready.store(true, std::memory_order_release);
