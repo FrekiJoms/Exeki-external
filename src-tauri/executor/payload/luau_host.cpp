@@ -63,8 +63,8 @@ struct Config {
 // Local fallbacks used only when profile sentinels are 0 (unverified build).
 // Their addresses are passed to the vendored VM in place of client sentinels.
 // Raw storage avoids touching vendored struct layouts from this TU.
-alignas(16) static uint8_t g_local_nil_value[sizeof(TValue)] = {};
-alignas(16) static uint8_t g_local_dummy_node[sizeof(LuaNode)] = {};
+alignas(16) static unsigned char g_local_nil_value[sizeof(TValue)] = {};
+alignas(16) static unsigned char g_local_dummy_node[sizeof(LuaNode)] = {};
 
 Config g_config;
 std::shared_ptr<Pipe> g_pipe;
@@ -476,18 +476,18 @@ bool looks_like_lua_state(lua_State* L) {
     if (!L || !readable(reinterpret_cast<uint64_t>(L), sizeof(lua_State))) return false;
     const uint64_t base = reinterpret_cast<uint64_t>(L);
     if (!readable(base, 0x88)) return false;
-    uint64_t global = 0, stack = 0, stack_base = 0, top = 0, stack_last = 0;
+    uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
     uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
     if (!read_value(base + offsetof(lua_State, global), global)) return false;
     if (!read_value(base + offsetof(lua_State, stack), stack)) return false;
     if (!read_value(base + offsetof(lua_State, base), stack_base)) return false;
-    if (!read_value(base + offsetof(lua_State, top), top)) return false;
+    if (!read_value(base + offsetof(lua_State, top), top_value)) return false;
     if (!read_value(base + offsetof(lua_State, stack_last), stack_last)) return false;
     if (!read_value(base + offsetof(lua_State, ci), ci)) return false;
     if (!read_value(base + offsetof(lua_State, base_ci), base_ci)) return false;
     if (!read_value(base + offsetof(lua_State, gt), gt)) return false;
     if (!read_value(base + offsetof(lua_State, userdata), userdata)) return false;
-    if (!global || !stack || !stack_base || !top || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
+    if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
     if (static_cast<int>(*reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
     {
         const uint8_t st = reinterpret_cast<const uint8_t*>(L)[3];
@@ -496,7 +496,7 @@ bool looks_like_lua_state(lua_State* L) {
     uint64_t mainthread = 0;
     if (!read_value(global + offsetof(global_State, mainthread), mainthread)) return false;
     if (mainthread != base) return false;
-    if (!(stack <= stack_base && stack_base <= top && top <= stack_last)) return false;
+    if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
     uint64_t gc_threshold = 0, total_bytes = 0;
     if (!read_value(global + offsetof(global_State, GCthreshold), gc_threshold)) return false;
     if (!read_value(global + offsetof(global_State, totalbytes), total_bytes)) return false;
@@ -571,29 +571,37 @@ uint64_t find_script_context_via_fake_datamodel() {
 // SEH-guarded call into the client getter. An unverified RVA can fault;
 // guarding contains it to a failed attach instead of a client crash.
 // MSVC forbids __try in a function that also unwinds C++ objects, so the
-// guarded call lives in a tiny extern "C" helper with only POD locals.
-extern "C" lua_State* exeki_call_get_lua_state_guarded(uint64_t getter_addr, uint64_t script_context, bool* faulted) {
-    *faulted = false;
-    using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
-    const auto getter = reinterpret_cast<Getter>(getter_addr);
-    uint64_t null_identity = 0;
-    uint64_t null_script = 0;
-    lua_State* result = nullptr;
-    __try {
-        result = getter(script_context, &null_identity, &null_script);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *faulted = true;
-        result = nullptr;
-    }
-    return result;
-}
+// guarded call lives in a tiny helper with only POD locals and no C++
+// exception handling in scope.
+namespace seh {
+using GetterFn = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
+}  // namespace seh
 
 lua_State* call_get_lua_state_guarded(uint64_t script_context) {
     if (!g_config.get_lua_state) return nullptr;
-    bool faulted = false;
-    lua_State* state = exeki_call_get_lua_state_guarded(g_config.get_lua_state, script_context, &faulted);
-    if (faulted) return nullptr;
-    return looks_like_lua_state(state) ? state : nullptr;
+    struct GetterArgs {
+        uint64_t getter_addr = 0;
+        uint64_t script_context = 0;
+        uint64_t null_identity = 0;
+        uint64_t null_script = 0;
+        lua_State* result = nullptr;
+        bool faulted = false;
+    };
+    GetterArgs args{};
+    args.getter_addr = g_config.get_lua_state;
+    args.script_context = script_context;
+    // __try/__except must not coexist with C++ object unwinding in this
+    // function; GetterArgs is POD and no destructors run here.
+    __try {
+        using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
+        auto getter = reinterpret_cast<Getter>(args.getter_addr);
+        args.result = getter(args.script_context, &args.null_identity, &args.null_script);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        args.faulted = true;
+        args.result = nullptr;
+    }
+    if (args.faulted) return nullptr;
+    return looks_like_lua_state(args.result) ? args.result : nullptr;
 }
 uint64_t find_script_context() {
     if (g_config.task_scheduler && g_config.jobs_begin && g_config.jobs_end &&
