@@ -340,15 +340,22 @@ export default function App() {
     };
   }, [appWindow]);
 
+  const forceCloseWindow = useCallback(() => {
+    if (appWindow) {
+      allowCloseRef.current = true;
+      void appWindow.destroy().catch((error) => {
+        allowCloseRef.current = false;
+        notify(`Could not close window: ${errorMessage(error)}`, "error");
+      });
+    } else {
+      window.close();
+    }
+  }, [appWindow, notify]);
+
   const requestWindowClose = useCallback(() => {
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty);
     if (!dirtyTabs.length) {
-      if (appWindow) {
-        allowCloseRef.current = true;
-        void appWindow.close().catch(() => undefined);
-      } else {
-        window.close();
-      }
+      forceCloseWindow();
       return;
     }
 
@@ -362,19 +369,13 @@ export default function App() {
       message: `You have unsaved edits in ${previewNames}${suffix}. Closing now will discard those changes.`,
       confirmLabel: "Discard and close",
       danger: true,
-      action: () => {
-        allowCloseRef.current = true;
-        if (appWindow) {
-          void appWindow.close().catch(() => undefined);
-        } else {
-          window.close();
-        }
-      },
+      action: forceCloseWindow,
     });
-  }, [appWindow]);
+  }, [forceCloseWindow]);
 
   useEffect(() => {
     if (!appWindow) return;
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     void appWindow
       .onCloseRequested((event) => {
@@ -385,9 +386,14 @@ export default function App() {
         requestWindowClose();
       })
       .then((stop) => {
-        unlisten = stop;
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [appWindow, requestWindowClose]);
