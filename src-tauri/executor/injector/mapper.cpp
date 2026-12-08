@@ -303,8 +303,10 @@ std::vector<uint8_t> build_stub(uint64_t image_base, uint64_t args_base, uint64_
                                 uint64_t context, uint64_t nt_continue) {
     std::vector<uint8_t> stub;
     stub.reserve(0xA0);
-    // sub rsp, 0x28 (shadow space + alignment)
-    stub.insert(stub.end(), {0x48, 0x83, 0xEC, 0x28});
+    // sub rsp, 0x30 (0x20 shadow space + 0x10 pad). The hijack entry RSP is
+    // 16-byte aligned with no return address, so the frame must be a multiple
+    // of 16 for the callee entry (after the call push) to satisfy the x64 ABI.
+    stub.insert(stub.end(), {0x48, 0x83, 0xEC, 0x30});
     // mov qword ptr [rsp], 0  (clear return slot)
     stub.insert(stub.end(), {0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00});
 
@@ -481,7 +483,23 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
             if (!progress) break;
             DWORD exit_code = 0;
             if (GetExitCodeProcess(process, &exit_code) && exit_code != STILL_ACTIVE) {
-                last_error_text = "Target process exited during bootstrap (status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ").";
+                const char* stage = "unknown";
+                switch (observed) {
+                    case static_cast<uint32_t>(PayloadStatus::Pending): stage = "Pending"; break;
+                    case static_cast<uint32_t>(PayloadStatus::Running): stage = "Running(stub entered, bootstrap not yet reported)"; break;
+                    case 7: stage = "BootstrapEntered"; break;
+                    case 8: stage = "TlsReady"; break;
+                    case 9: stage = "CrtInit"; break;
+                    case 10: stage = "StartCalled(ExekiStart)"; break;
+                    case 11: stage = "TlsAlloc"; break;
+                    case 12: stage = "TlsBlockAlloc"; break;
+                    case 13: stage = "TlsCopy"; break;
+                    case 14: stage = "TlsSetValue"; break;
+                    case 15: stage = "TlsCallbacks"; break;
+                    case 0: stage = "Ok"; break;
+                    default: stage = "failure-code"; break;
+                }
+                last_error_text = "Target process exited during bootstrap (stage=" + std::string(stage) + ", status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ").";
                 error = last_error_text;
                 return false;
             }
