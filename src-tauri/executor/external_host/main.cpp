@@ -1532,6 +1532,33 @@ void finish_job(const std::shared_ptr<RunJob>& job) {
     if (g_active_run == job) g_active_run.reset();
 }
 
+static bool remote_rawrunprotected_noop_test(uint64_t L, std::string& detail) {
+    detail.clear();
+    std::string alloc_error;
+    const uint64_t ret_addr = exeki::remote_alloc(g_process, 16, PAGE_READWRITE, alloc_error);
+    if (!ret_addr) { detail = "noop alloc failed: " + alloc_error; return false; }
+    const uint8_t ret_insn = 0xC3;
+    bool ok = write_mem(ret_addr, &ret_insn, sizeof(ret_insn));
+    if (ok) {
+        DWORD old_protect = 0;
+        ok = VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(ret_addr), 16, PAGE_EXECUTE_READ, &old_protect) != FALSE;
+        if (!ok) detail = exeki::last_error("VirtualProtectEx(noop)");
+    }
+    if (!ok) {
+        if (detail.empty()) detail = "noop write failed";
+        exeki::remote_free(g_process, ret_addr, alloc_error);
+        return false;
+    }
+
+    uint64_t result = 0;
+    std::string call_error;
+    const bool called = g_caller.call(g_luaD_rawrunprotected, {L, ret_addr, 0}, result, call_error, kCallTimeoutMs);
+    exeki::remote_free(g_process, ret_addr, alloc_error);
+    if (!called) { detail = call_error; return false; }
+    if (result != LUA_OK) { detail = "noop returned status " + std::to_string(result); return false; }
+    return true;
+}
+
 void run_worker(std::shared_ptr<RunJob> job) {
     const auto finish = [&](const std::string& terminal) {
         emit_run_event(job->id, terminal, terminal == "stopped" ? "Run cancelled." : "");
@@ -1601,6 +1628,15 @@ void run_worker(std::shared_ptr<RunJob> job) {
         emit_run_event(job->id, "runtime_error", "Could not write the compiled chunk into Roblox.");
         finish("completed");
         return;
+    }
+
+    if (g_luaD_rawrunprotected) {
+        std::string noop_error;
+        if (!remote_rawrunprotected_noop_test(thread, noop_error)) {
+            emit_run_event(job->id, "runtime_error", "luaD_rawrunprotected noop test failed: " + noop_error);
+            finish("completed");
+            return;
+        }
     }
 
     uint64_t load_status = 0;
