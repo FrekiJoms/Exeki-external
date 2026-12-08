@@ -1026,8 +1026,25 @@ uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out
                         if (!read_at(desc + kRaycastBoundFn, fn)) continue;
                         if (!fn || !is_exec_protect(query_protect(fn))) continue;
                         if (name_out) {
+                            char ptrbuf[32];
+                            std::snprintf(ptrbuf, sizeof(ptrbuf), "ptr=0x%llX", (unsigned long long)name_ptr);
+                            *name_out = ptrbuf;
                             char nb[64] = {};
-                            if (name_ptr && read_mem(name_ptr, nb, sizeof(nb) - 1)) *name_out = nb;
+                            if (name_ptr && read_mem(name_ptr, nb, sizeof(nb) - 1)) {
+                                if (nb[0]) *name_out += std::string(" raw='") + nb + "'";
+                                // Some Roblox name objects wrap an inner char*; probe common offsets.
+                                for (uint64_t inner_off : {0x00ull, 0x08ull, 0x10ull, 0x18ull, 0x20ull}) {
+                                    uint64_t inner = 0;
+                                    if (!read_at(name_ptr + inner_off, inner) || !inner) continue;
+                                    char ib[64] = {};
+                                    if (!read_mem(inner, ib, sizeof(ib) - 1) || !ib[0]) continue;
+                                    char innerbuf[32];
+                                    std::snprintf(innerbuf, sizeof(innerbuf), " inner=0x%llX", (unsigned long long)inner);
+                                    *name_out += innerbuf;
+                                    *name_out += std::string(" inner_off=") + std::to_string(inner_off) + " inner='" + ib + "'";
+                                    break;
+                                }
+                            }
                         }
                         return desc;
                     }
@@ -1225,7 +1242,7 @@ public:
 
         bool completed = false;
         uint64_t result = 0;
-        const ULONGLONG deadline = GetTickCount64() + kCallTimeoutMs;
+        const ULONGLONG deadline = GetTickCount64() + (kCallTimeoutMs * 4);
         while (GetTickCount64() < deadline) {
             uint32_t done = 0;
             if (read_mem(state + callgate::kStDone, &done, sizeof(done)) && done == 1) {
