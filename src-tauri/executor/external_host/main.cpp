@@ -1008,7 +1008,7 @@ uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out
         uint64_t next = rb + rs;
         uint64_t re_ = next < end ? next : end;
         if (re_ <= addr) break;
-        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && !is_exec_protect(mbi.Protect);
         if (usable) {
             uint64_t s = rb > base ? rb : base;
             uint64_t e = re_;
@@ -1175,14 +1175,35 @@ public:
         callgate::mark_cfg(stub);
 
         if (!callgate::write_slot(slot, stub)) {
+            bool write_same = callgate::write_slot(slot, orig); // write current value back; safe no-op
             // Try temporarily unprotecting the .data slot.
             DWORD old = 0;
+            DWORD vp_error = 0;
+            bool vp_ok = false;
             uint64_t page = slot & ~static_cast<uint64_t>(0xFFF);
-            if (VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(page), 0x1000, PAGE_READWRITE, &old)) {
+            DWORD before_protect = callgate::query_protect(slot);
+            ::SetLastError(0);
+            vp_ok = VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(page), 0x1000, PAGE_READWRITE, &old) != FALSE;
+            vp_error = ::GetLastError();
+            if (vp_ok) {
                 patched = callgate::write_slot(slot, stub);
                 VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(page), 0x1000, old, &old);
             }
-            if (!patched) { error = "slot patch failed"; cleanup(); return false; }
+            uint64_t readback = 0;
+            read_at(slot, readback);
+            if (!patched) {
+                error = "slot patch failed;" + scan_debug +
+                        " slot=0x" + hexstr(slot) +
+                        " orig=0x" + hexstr(orig) +
+                        " stub=0x" + hexstr(stub) +
+                        " before_protect=0x" + hexstr(before_protect) +
+                        " old_protect=0x" + hexstr(old) +
+                        " write_same=" + (write_same ? "1" : "0") +
+                        " vp_ok=" + (vp_ok ? "1" : "0") +
+                        " vp_error=" + std::to_string(vp_error) +
+                        " readback=0x" + hexstr(readback);
+                cleanup(); return false;
+            }
         } else {
             patched = true;
         }
