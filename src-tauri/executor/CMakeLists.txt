@@ -156,7 +156,7 @@ set_source_files_properties(payload/bootstrap.cpp PROPERTIES
 )
 # SEH-only TU: no C++ EH in scope, so __try is legal here.
 set_source_files_properties(payload/seh_getter.cpp PROPERTIES
-  COMPILE_OPTIONS "/EHs-c-"
+  COMPILE_OPTIONS "/TC;/EHs-c-"
 )
 
 # ---------------------------------------------------------------------------
