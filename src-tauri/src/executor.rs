@@ -1,9 +1,10 @@
 use crate::AppState;
 use serde::Serialize;
 use std::{
+    fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
     thread,
 };
@@ -42,9 +43,9 @@ struct RuntimeEvent {
 pub struct RemoteSession {
     pub pid: u32,
     pub client_version: String,
+    pub pipe_name: String,
     pub state: Mutex<String>,
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    pipe: Mutex<Option<File>>,
 }
 
 impl RemoteSession {
@@ -59,12 +60,12 @@ impl RemoteSession {
     }
 
     fn send_json(&self, line: &str) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().map_err(|_| "The external bridge input is unavailable.".to_string())?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| format!("Could not send a command to the external bridge: {e}"))
+        let mut pipe = self.pipe.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
+        let file = pipe.as_mut().ok_or_else(|| "The payload pipe is closed.".to_string())?;
+        file.write_all(line.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("Could not send a command to the payload: {e}"))
     }
 }
 
@@ -177,7 +178,7 @@ fn status_for(session: &RemoteSession, detail: &str) -> AttachStatus {
     AttachStatus {
         pid: session.pid,
         client_version: session.client_version.clone(),
-        pipe_name: String::new(),
+        pipe_name: session.pipe_name.clone(),
         state: session.get_state(),
         detail: detail.to_string(),
     }
@@ -198,7 +199,7 @@ fn resource_or_dev(app: &AppHandle, rel: &str, dev: &str) -> Result<PathBuf, Str
     if p.is_file() {
         return Ok(p);
     }
-    Err(format!("Missing {rel}. Build the external helper first."))
+    Err(format!("Missing {rel}. Build the executor helpers first."))
 }
 
 fn profile_expected_version(profile: &PathBuf) -> Option<String> {
@@ -253,52 +254,67 @@ fn parse_json_string_field(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn spawn_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, session: Arc<RemoteSession>, stdout: std::process::ChildStdout) {
+fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, session: Arc<RemoteSession>, file: File) {
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
+        let reader = BufReader::new(file);
         let mut last_detail = String::new();
         for line in reader.lines().flatten() {
-            let event = parse_json_string_field(&line, "event").unwrap_or_default();
-            match event.as_str() {
-                "run" => {
-                    let run_id = parse_json_string_field(&line, "run_id").unwrap_or_default();
-                    let kind = parse_json_string_field(&line, "kind").unwrap_or_default();
+            let kind = parse_json_string_field(&line, "kind").unwrap_or_default();
+            match kind.as_str() {
+                "hello" | "status" => {
+                    let status = parse_json_string_field(&line, "status").unwrap_or_default();
                     let text = parse_json_string_field(&line, "text").unwrap_or_default();
-                    if !run_id.is_empty() {
-                        emit_runtime(&app, runtime_event(&run_id, &kind, &text));
+                    if !text.is_empty() {
+                        last_detail = text.clone();
                     }
-                }
-                "starting" | "ready" | "error" | "detached" => {
-                    let detail = parse_json_string_field(&line, "detail").unwrap_or_default();
-                    if !detail.is_empty() { last_detail = detail.clone(); }
-                    let mapped = if event == "starting" { "attaching" } else { event.as_str() };
-                    session.set_state(mapped);
+                    let (state, detail) = if status == "ready" {
+                        ("ready", if text.is_empty() { "Payload ready.".to_string() } else { text })
+                    } else if status == "initializing" || status == "attaching" {
+                        ("attaching", if text.is_empty() { "Payload initializing...".to_string() } else { text })
+                    } else if status == "detached" {
+                        ("detached", if text.is_empty() { "Detached.".to_string() } else { text })
+                    } else if status.starts_with("error") {
+                        let detail = if text.is_empty() { status.clone() } else { text };
+                        last_detail = detail.clone();
+                        ("error", detail)
+                    } else {
+                        continue;
+                    };
+                    session.set_state(state);
                     emit_status(&app, AttachStatus {
                         pid: session.pid,
                         client_version: session.client_version.clone(),
-                        pipe_name: String::new(),
-                        state: mapped.to_string(),
+                        pipe_name: session.pipe_name.clone(),
+                        state: state.to_string(),
                         detail,
                     });
                 }
                 "pong" => {}
+                "output" | "warning" | "error" | "completed" | "stopped" => {
+                    let run_id = parse_json_string_field(&line, "run_id").unwrap_or_default();
+                    let text = parse_json_string_field(&line, "text").unwrap_or_default();
+                    if !run_id.is_empty() {
+                        let mapped = if kind == "error" { "runtime_error" } else { kind.as_str() };
+                        emit_runtime(&app, runtime_event(&run_id, mapped, &text));
+                    }
+                }
                 _ => {}
             }
         }
 
         let current = session.get_state();
         let detail = if !last_detail.is_empty() && (current == "error" || current == "attaching" || current == "ready") {
-            format!("External bridge exited: {}", last_detail)
+            format!("Payload pipe closed: {}", last_detail)
         } else if current == "ready" || current == "attaching" {
-            "The external bridge exited. Detach and reattach after joining a game.".to_string()
+            "The payload pipe closed. Detach and reattach after joining a game.".to_string()
         } else {
-            "The external bridge exited.".to_string()
+            "The payload pipe closed.".to_string()
         };
         session.set_state("detached");
         emit_status(&app, AttachStatus {
             pid: session.pid,
             client_version: session.client_version.clone(),
-            pipe_name: String::new(),
+            pipe_name: session.pipe_name.clone(),
             state: "detached".into(),
             detail,
         });
@@ -327,7 +343,8 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         .find(|item| item.pid == pid)
         .ok_or_else(|| "The selected Roblox process is no longer running.".to_string())?;
 
-    let helper = resource_or_dev(&app, "executor/exeki-external-host.exe", "executor/build/Release/exeki-external-host.exe")?;
+    let injector = resource_or_dev(&app, "executor/exeki-injector.exe", "executor/build/Release/exeki-injector.exe")?;
+    let payload = resource_or_dev(&app, "executor/exeki-payload.dll", "executor/build/Release/exeki-payload.dll")?;
     let profile = resource_or_dev(&app, "executor/roblox-0.749.json", "executor/profiles/roblox-0.749.json")?;
 
     if let Some(expected) = profile_expected_version(&profile) {
@@ -340,48 +357,77 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         }
     }
 
-    let mut cmd = Command::new(&helper);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let pipe_short = format!("exeki-{pid}-{stamp}");
+    let pipe_full = format!(r"\\.\pipe\{pipe_short}");
+
+    let mut cmd = Command::new(&injector);
     cmd.arg("--pid")
         .arg(pid.to_string())
+        .arg("--dll")
+        .arg(&payload)
+        .arg("--pipe")
+        .arg(&pipe_short)
         .arg("--profile")
         .arg(&profile)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .arg("--version")
+        .arg(&process.client_version);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start the external bridge: {e}"))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Could not start the injector: {e}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = format!("{} {}", stdout, stderr).trim().to_string();
+        return Err(format!("Injection failed ({}). {}", output.status, detail));
+    }
 
-    let stdin = child.stdin.take().ok_or_else(|| "The external bridge stdin is unavailable.".to_string())?;
-    let stdout = child.stdout.take().ok_or_else(|| "The external bridge stdout is unavailable.".to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let file = loop {
+        match OpenOptions::new().read(true).write(true).open(&pipe_full) {
+            Ok(file) => break file,
+            Err(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("Payload pipe did not appear: {error}"));
+                }
+                thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    };
+    let reader_file = file
+        .try_clone()
+        .map_err(|e| format!("Could not clone the payload pipe: {e}"))?;
 
     let session = Arc::new(RemoteSession {
         pid,
         client_version: process.client_version.clone(),
+        pipe_name: pipe_full.clone(),
         state: Mutex::new("attaching".into()),
-        child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
+        pipe: Mutex::new(Some(file)),
     });
     set_remote(state.inner(), Some(session.clone()))?;
 
     let detail = format!(
-        "External mode (no DLL/PE injected). Resolving Roblox ScriptContext/Luau state for {}. Stop is cooperative; Hyperion may kill unstable sessions.",
-        process.client_version
+        "Internal mode: payload mapped into Roblox PID {} ({}). Waiting for the Luau pump to become ready...",
+        pid, process.client_version
     );
     let status = AttachStatus {
         pid,
         client_version: process.client_version,
-        pipe_name: String::new(),
+        pipe_name: pipe_full,
         state: "attaching".into(),
         detail: detail.clone(),
     };
     emit_status(&app, status.clone());
-    spawn_reader(app.clone(), state.remote.clone(), session, stdout);
+    spawn_pipe_reader(app.clone(), state.remote.clone(), session, reader_file);
     Ok(status)
 }
 
@@ -395,19 +441,18 @@ pub fn detach_process(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
         return Ok(());
     };
 
-    let _ = session.send_json("{\"op\":\"detach\"}");
+    let _ = session.send_json("{\"command\":\"detach\"}");
     session.set_state("detached");
-
-    let mut child = session.child.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Ok(mut pipe) = session.pipe.lock() {
+        *pipe = None;
+    }
 
     emit_status(&app, AttachStatus {
         pid: session.pid,
         client_version: session.client_version.clone(),
-        pipe_name: String::new(),
+        pipe_name: session.pipe_name.clone(),
         state: "detached".into(),
-        detail: "Detached from Roblox. Any in-game script started by the bridge may still be running (cooperative stop only).".into(),
+        detail: "Detached from Roblox. The in-game payload remains mapped until Roblox exits; scripts it scheduled may still be running (cooperative stop only).".into(),
     });
     Ok(())
 }
@@ -417,7 +462,7 @@ pub fn executor_status(state: State<'_, AppState>) -> Result<Option<AttachStatus
     let Some(session) = active_remote(state.inner())? else {
         return Ok(None);
     };
-    Ok(Some(status_for(&session, "External attach session active.")))
+    Ok(Some(status_for(&session, "Payload attach session active.")))
 }
 
 pub fn run_remote_script_impl(source: String, _app: AppHandle, state: &AppState) -> Result<String, String> {
@@ -427,7 +472,7 @@ pub fn run_remote_script_impl(source: String, _app: AppHandle, state: &AppState)
     let session = active_remote(state)?.ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
     let session_state = session.get_state();
     if session_state != "ready" {
-        return Err(format!("Executor is not ready ({session_state}). Join a Roblox game and wait for the external bridge to finish attaching."));
+        return Err(format!("Executor is not ready ({session_state}). Join a Roblox game and wait for the payload bridge to finish attaching."));
     }
 
     let run_id = format!(
@@ -455,13 +500,13 @@ pub fn run_remote_script_impl(source: String, _app: AppHandle, state: &AppState)
         }
     }
 
-    let command = format!("{{\"op\":\"run\",\"id\":\"{}\",\"source\":\"{}\"}}", run_id, escaped);
+    let command = format!("{{\"command\":\"execute\",\"run_id\":\"{}\",\"source\":\"{}\"}}", run_id, escaped);
     session.send_json(&command)?;
     Ok(run_id)
 }
 
 pub fn stop_remote_run_impl(run_id: String, state: &AppState) -> Result<(), String> {
     let session = active_remote(state)?.ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
-    let command = format!("{{\"op\":\"stop\",\"id\":\"{}\"}}", run_id);
+    let command = format!("{{\"command\":\"cancel\",\"run_id\":\"{}\"}}", run_id);
     session.send_json(&command)
 }

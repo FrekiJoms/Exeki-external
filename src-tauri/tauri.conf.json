@@ -44,6 +44,8 @@
     "longDescription": "Exeki is a Windows Luau workspace with a local sandbox and an optional Roblox client attach mode.",
     "resources": [
       "executor/exeki-external-host.exe",
+      "executor/exeki-injector.exe",
+      "executor/exeki-payload.dll",
       "executor/roblox-0.749.json"
     ]
   }
