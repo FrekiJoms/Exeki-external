@@ -32,6 +32,7 @@ struct Image {
     uint32_t size_of_headers = 0;
     uint32_t reloc_rva = 0;
     uint32_t reloc_size = 0;
+    uint32_t security_cookie_rva = 0;
     uint32_t import_rva = 0;
     uint32_t import_size = 0;
     uint32_t export_rva = 0;

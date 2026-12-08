@@ -528,6 +528,10 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                     case 13: stage = "TlsCopy"; break;
                     case 14: stage = "TlsSetValue"; break;
                     case 15: stage = "TlsCallbacks"; break;
+                    case 16: stage = "CrtPreUnwind"; break;
+                    case 17: stage = "CrtPreCookie"; break;
+                    case 18: stage = "CookieUninitialized"; break;
+                    case 19: stage = "CrtEntryCall"; break;
                     case 0: stage = "Ok"; break;
                     default: stage = "failure-code"; break;
                 }
@@ -675,6 +679,25 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
     args.nt_continue = nt_continue;
     args.rtl_add_function_table = rtl_add;
     args.rtl_delete_function_table = rtl_delete;
+    args.security_cookie_addr = image.security_cookie_rva ? image_base + image.security_cookie_rva : 0;
+    // Reseed a still-default security cookie before bootstrap: with the
+    // loader bypassed, nobody initializes __security_cookie, and /GS code
+    // in CRT startup faults or fails the cookie check. Randomize when the
+    // slot still holds the link-time default (or zero).
+    if (args.security_cookie_addr) {
+        uint64_t current = 0;
+        if (read_remote(process, args.security_cookie_addr, &current, sizeof(current), error)) {
+            if (current == 0 || current == 0x00002B992DDFA232ull) {
+                uint64_t seed = 0;
+                // Cheap entropy: time + pid + stack-ish mix via GetTickCount64.
+                seed = (static_cast<uint64_t>(GetTickCount64()) << 32) ^
+                       static_cast<uint64_t>(GetProcessId(process)) ^ 0x9E3779B97F4A7C15ull;
+                if ((seed & static_cast<uint64_t>(0xFFFF0000FFFF0000ull)) == 0) seed |= 0x00002B992DDFA232ull;
+                seed &= ~static_cast<uint64_t>(0xFFFF000000000000ull);
+                (void)write_remote(process, args.security_cookie_addr, &seed, sizeof(seed), error);
+            }
+        }
+    }
     args.fn_tls_alloc = fn_tls_alloc;
     args.fn_tls_set_value = fn_tls_set_value;
     args.fn_virtual_alloc = fn_virtual_alloc;

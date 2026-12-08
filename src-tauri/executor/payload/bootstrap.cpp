@@ -95,18 +95,39 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     set_status(args, exeki::PayloadStatus::TlsReady);
 
     // ------------------------------------------------------------------
-    // Unwind metadata is intentionally NOT registered here. RtlAddFunctionTable
-    // on the hijacked (suspended) thread is a documented deadlock/crash vector
-    // (loader-lock contention); registration is deferred to ExekiStart, which
-    // runs after CRT init on the bootstrap thread return path. See main.cpp.
+    // Unwind metadata: register BEFORE any CRT code runs so C++ exceptions
+    // during static init can unwind. Registering here (not on the hijacked
+    // suspend path) matches manual-map practice; the earlier deferral to
+    // ExekiStart left CRT init itself unprotected (CrtInit crash).
     // ------------------------------------------------------------------
-    (void)base;
+    set_status(args, static_cast<exeki::PayloadStatus>(16)); // CrtPre: unwind register
+    if (args->pdata_rva && args->pdata_size && args->rtl_add_function_table) {
+        using AddFunctionTable = BOOLEAN(NTAPI*)(PRUNTIME_FUNCTION, DWORD, ULONG_PTR);
+        auto add = reinterpret_cast<AddFunctionTable>(args->rtl_add_function_table);
+        add(reinterpret_cast<PRUNTIME_FUNCTION>(base + args->pdata_rva),
+            args->pdata_size / sizeof(RUNTIME_FUNCTION), static_cast<ULONG_PTR>(base));
+    }
+    set_status(args, static_cast<exeki::PayloadStatus>(17)); // CrtPre: security cookie check
+    {
+        // /GS cookie lives in .data (__security_cookie). With /GS- on this TU
+        // only bootstrap is exempt; the rest of the payload is /GS. If the
+        // cookie slot is still the default (uninitialized) value, CRT startup
+        // corrupts it. Detect and fail closed with a distinct status instead
+        // of crashing inside _DllMainCRTStartup. The injector reseeds it.
+        const uint64_t cookie_slot = args->security_cookie_addr;
+        if (cookie_slot && (*reinterpret_cast<const uint64_t*>(cookie_slot) == 0 ||
+                            *reinterpret_cast<const uint64_t*>(cookie_slot) == 0x00002B992DDFA232ull)) {
+            set_status(args, static_cast<exeki::PayloadStatus>(18));
+            return;
+        }
+    }
 
     // ------------------------------------------------------------------
     // CRT initialization. _DllMainCRTStartup runs static initializers and the
     // payload's DllMain. ExekiStart is a separate export so the bootstrap does
     // not depend on DllMain's loader-lock context.
     // ------------------------------------------------------------------
+    set_status(args, static_cast<exeki::PayloadStatus>(19)); // CrtPre: entry call
     if (!args->image_entry) {
         set_status(args, exeki::PayloadStatus::CrtFailure);
         return;

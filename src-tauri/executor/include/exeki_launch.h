@@ -97,6 +97,7 @@ struct LaunchArgs {
     uint64_t fn_tls_alloc = 0;
     uint64_t fn_tls_set_value = 0;
     uint64_t fn_virtual_alloc = 0;
+    uint64_t security_cookie_addr = 0; // absolute __security_cookie in mapped image (0 = unknown)
 
     // Version-resilient discovery (appended; 0 = feature disabled).
     // FakeDataModel.Pointer RVA + RealDataModel offset let the payload find

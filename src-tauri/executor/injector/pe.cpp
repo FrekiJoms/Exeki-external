@@ -117,6 +117,14 @@ bool load(const std::wstring& path, Image& image, std::string& error) {
         image.sections.push_back(std::move(section));
     }
 
+    if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+        const uint32_t lc_rva = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+        const auto* lc = at<IMAGE_LOAD_CONFIG_DIRECTORY64>(image, lc_rva);
+        if (lc && lc->SecurityCookie >= image.preferred_base) {
+            image.security_cookie_rva = static_cast<uint32_t>(lc->SecurityCookie - image.preferred_base);
+        }
+    }
+
     if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS) {
         const uint32_t tls_rva = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
         if (tls_rva) {
