@@ -1087,10 +1087,12 @@ private:
             return ExecOutcome::NoThread;
         }
 
+        DWORD remote_thread_id = 0;
+        const uint64_t stub_address = stub + normal_stub_offset;
         HANDLE thread = CreateRemoteThread(
             g_thread_process, nullptr, 0,
-            reinterpret_cast<LPTHREAD_START_ROUTINE>(stub + normal_stub_offset),
-            reinterpret_cast<LPVOID>(data_page_), 0, nullptr);
+            reinterpret_cast<LPTHREAD_START_ROUTINE>(stub_address),
+            reinterpret_cast<LPVOID>(data_page_), 0, &remote_thread_id);
         if (!thread) {
             error = exeki::last_error("CreateRemoteThread");
             return ExecOutcome::NoThread;
@@ -1098,18 +1100,34 @@ private:
 
         const DWORD wait = WaitForSingleObject(thread, timeout_ms);
         if (wait != WAIT_OBJECT_0) {
-            error = "The remote thread did not finish before the timeout.";
+            error = "The remote thread did not finish before the timeout. wait=" + std::to_string(wait) +
+                    " thread_id=" + std::to_string(remote_thread_id) +
+                    " stub=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)stub_address); return std::string(b);}();
             CloseHandle(thread);
             return ExecOutcome::Failed;
         }
+        DWORD remote_exit_code = 0;
+        GetExitCodeThread(thread, &remote_exit_code);
         CloseHandle(thread);
 
         uint64_t done = 0;
+        uint64_t remote_result = 0;
+        read_mem(data_page_ + offsetof(CallData, result), &remote_result, sizeof(remote_result));
         if (!read_mem(data_page_ + offsetof(CallData, done), &done, sizeof(done)) || !done) {
-            error = "The remote thread returned without completing the call.";
+            CallData observed{};
+            read_mem(data_page_, &observed, sizeof(observed));
+            error = "The remote thread returned without completing the call." +
+                    std::string(" wait=") + std::to_string(wait) +
+                    " done=" + std::to_string(done) +
+                    " result=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)remote_result); return std::string(b);}() +
+                    " thread_exit=" + std::to_string(remote_exit_code) +
+                    " thread_id=" + std::to_string(remote_thread_id) +
+                    " stub=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)stub_address); return std::string(b);}() +
+                    " fn=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)observed.fn); return std::string(b);}() +
+                    " data_page=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)data_page_); return std::string(b);}();
             return ExecOutcome::Failed;
         }
-        read_mem(data_page_ + offsetof(CallData, result), &result, sizeof(result));
+        result = remote_result;
         return ExecOutcome::Success;
     }
 
@@ -1631,6 +1649,15 @@ void run_worker(std::shared_ptr<RunJob> job) {
         emit_run_event(job->id, "runtime_error", "Could not write the compiled chunk into Roblox.");
         finish("completed");
         return;
+    }
+
+    if (g_luaD_rawrunprotected) {
+        std::string remote_check;
+        if (!remote_call_self_test(remote_check)) {
+            emit_run_event(job->id, "runtime_error", "remote-call self test failed: " + remote_check);
+            finish("completed");
+            return;
+        }
     }
 
     if (g_luaD_rawrunprotected) {
