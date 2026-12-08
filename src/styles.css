@@ -1023,7 +1023,7 @@ body.is-resizing-vertical * {
   overscroll-behavior: contain;
 }
 
-.tree {
+.explorer-scroll .tree {
   padding: 4px 5px 10px;
 }
 

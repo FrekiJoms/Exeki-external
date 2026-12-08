@@ -547,6 +547,7 @@ function editorOptions(settings: Settings): MonacoEditor.IStandaloneEditorConstr
     bracketPairColorization: { enabled: true },
     guides: { indentation: true, bracketPairs: true },
     automaticLayout: true,
+    fixedOverflowWidgets: true,
     wordWrap: settings.wordWrap,
     tabSize: settings.tabSize,
     insertSpaces: true,
