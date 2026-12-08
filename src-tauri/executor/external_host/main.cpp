@@ -103,7 +103,7 @@ constexpr uint64_t kProtoChildCount = 0xA0;
 constexpr uint64_t kExtraShared = 0x18;
 constexpr uint64_t kExtraCapabilities = 0x38;
 constexpr uint64_t kExtraIdentity = 0x40; // exact-version RobloxExtraSpace::identity
-constexpr uint64_t kExtraSize = 0xA8;
+constexpr uint64_t kExtraSize = 0xB0;
 
 // ---------------------------------------------------------------------------
 // Remote call layout. The machine-code stubs in this file depend on it.

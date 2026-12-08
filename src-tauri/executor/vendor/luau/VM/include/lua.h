@@ -13,20 +13,21 @@ struct RobloxExtraSpace
 {
     struct Shared
     {
-        char Pad0[0x20];
-        void* ScriptContext; // 0x20
+        char Pad0[0x28];
+        void* ScriptContext; // +0x28
+        void* EngineContext; // +0x30
     };
 
     char Pad1[0x18];
-    Shared* SharedExtraSpace; // 0x18
+    Shared* SharedExtraSpace; // +0x18
     char Pad2[0x18];
-    uintptr_t Capabilities; // 0x38
-    char Pad3[0x20];
-    uintptr_t Identity; // 0x60
-    char Pad4[0x10];
-    std::weak_ptr<uintptr_t> Script; // 0x78
-    char Pad5[0x8];
-    std::weak_ptr<uintptr_t> Actor; // 0x90
+    uintptr_t Capabilities; // +0x38 (pointer to capability mask)
+    uintptr_t Identity; // +0x40 (identity int in low dword)
+    char Pad3[0x10];
+    std::weak_ptr<uintptr_t> Actor; // +0x58
+    void* InstanceDefiningCapabilities; // +0x68
+    std::weak_ptr<uintptr_t> Script; // +0x78
+    char Pad4[0x28];
 };
 
 // option for multiple returns in `lua_pcall' and `lua_call'
@@ -91,30 +92,32 @@ enum lua_Type
     LUA_TNIL = 0,     // must be 0 due to lua_isnoneornil
     LUA_TBOOLEAN = 1, // must be 1 due to l_isfalse
 
-    LUA_TLIGHTUSERDATA,
-    LUA_TNUMBER,
-    LUA_TINTEGER,
-    LUA_TVECTOR,
+    LUA_TLIGHTUSERDATA = 2,
+    LUA_TNUMBER = 3,
+    // 0.749 client tt space has no LUA_TINTEGER before LUA_TSTRING
+    // (live thread tag is 9 and LUA_T_COUNT ttname stride is 13).
+    // Keep the name for source compatibility at an unused value;
+    // do not create INTEGER values on client threads.
+    LUA_TVECTOR = 4,
 
-    LUA_TSTRING, // all types above this must be value types, all types below this must be GC types - see iscollectable
+    LUA_TSTRING = 5, // all types above this must be value types, all types below this must be GC types - see iscollectable
 
-    LUA_TTABLE,
-    LUA_TFUNCTION,
-    LUA_TUSERDATA,
-    LUA_TTHREAD,
-    LUA_TBUFFER,
-    LUA_TCLASS,
-    LUA_TOBJECT,
-
-    // values below this line are used in GCObject tags but may never show up in TValue type tags
+    LUA_TTABLE = 6,
+    LUA_TFUNCTION = 7,
+    LUA_TUSERDATA = 8,
+    LUA_TTHREAD = 9,
+    LUA_TBUFFER = 10,
+    LUA_TCLASS = 11,
+    LUA_TOBJECT = 12,
 
     // LUA_TDEADKEY is used in TKey to identify Luau table entries that have the value set to nil,
     // so that we can remove the strong reference to the key.
-    LUA_TDEADKEY,
+    LUA_TDEADKEY = 13,
 
     // These values should never show up in TValue tag types.
-    LUA_TPROTO,
-    LUA_TUPVAL,
+    LUA_TPROTO = 14,
+    LUA_TUPVAL = 15,
+    LUA_TINTEGER = 16,
 
     // the count of TValue type tags
     LUA_T_COUNT = LUA_TDEADKEY
@@ -529,15 +532,19 @@ struct lua_Debug
 struct lua_Callbacks
 {
     void* userdata;
-    void (*panic)(lua_State* L, int errcode);
+    void (*preresume)(lua_State* L);
+    void (*onallocate)(lua_State* L, void* block, size_t osize, size_t nsize, uint8_t memcat, int tt, int tag);
+    void (*onfree)(lua_State* L, void* block);
+    void (*userfinalizer)(lua_State* L, lua_State* co);
     void (*debugbreak)(lua_State* L, lua_Debug* ar);
+    void (*panic)(lua_State* L, int errcode);
+    void (*debugprotectederror)(lua_State* L);
+    void (*postresume)(lua_State* L);
+    int16_t (*useratom)(lua_State* L, const char* s, size_t l);
+    void (*debuginterrupt)(lua_State* L, lua_Debug* ar);
+    void (*interrupt)(lua_State* L, int gc);
     void (*debugstep)(lua_State* L, lua_Debug* ar);
-    void (*userthread)(lua_State* LP, lua_State* L); // 0x20
-    void (*debugprotectederror)(lua_State* L); // 0x28
-    void (*onallocate)(lua_State* L, size_t osize, size_t nsize); // 0x30
-    int16_t(*useratom)(lua_State* L, const char* s, size_t l); // 0x38
-    void (*debuginterrupt)(lua_State* L, lua_Debug* ar); // 0x40
-    void (*interrupt)(lua_State* L, int gc); // 0x48
+    void (*userthread)(lua_State* LP, lua_State* L); // +0x68 on 0.749
 };
 typedef struct lua_Callbacks lua_Callbacks;
 

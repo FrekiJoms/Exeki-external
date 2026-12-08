@@ -140,8 +140,7 @@ void cleanupcistack(lua_State* L)
 {
     for (CallInfo* lastci = L->ci; lastci != L->base_ci; lastci--)
     {
-        LUAU_ASSERT(clvalue(lastci->func)->usage > 0);
-        clvalue(lastci->func)->usage--;
+        ;;
     }
 }
 

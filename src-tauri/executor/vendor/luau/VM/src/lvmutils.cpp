@@ -682,7 +682,7 @@ LUAU_NOINLINE void luaV_callTM(lua_State* L, int nparams, int res)
     if (FFlag::LuauClosureUsageCounter)
     {
         ccl = clvalue(fun);
-        ccl->usage++;
+        ;;
     }
 
     LUAU_ASSERT(ttisfunction(ci->func));
@@ -701,8 +701,7 @@ LUAU_NOINLINE void luaV_callTM(lua_State* L, int nparams, int res)
 
     if (FFlag::LuauClosureUsageCounter)
     {
-        LUAU_ASSERT(ccl->usage > 0);
-        ccl->usage--;
+        ;;
     }
 
     // copy return value into parent stack

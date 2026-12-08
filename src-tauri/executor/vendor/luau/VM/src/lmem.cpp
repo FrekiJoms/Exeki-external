@@ -500,7 +500,7 @@ void* luaM_new_(lua_State* L, size_t nsize, uint8_t memcat)
 
     if (LUAU_UNLIKELY(!!g->cb.onallocate))
     {
-        g->cb.onallocate(L, 0, nsize);
+        g->cb.onallocate(L, block, 0, nsize, memcat, 0, 0);
     }
 
     return block;
@@ -540,7 +540,7 @@ GCObject* luaM_newgco_(lua_State* L, size_t nsize, uint8_t memcat)
 
     if (LUAU_UNLIKELY(!!g->cb.onallocate))
     {
-        g->cb.onallocate(L, 0, nsize);
+        g->cb.onallocate(L, block, 0, nsize, memcat, 0, 0);
     }
 
     return (GCObject*)block;
@@ -625,7 +625,7 @@ void* luaM_realloc_(lua_State* L, void* block, size_t osize, size_t nsize, uint8
 
     if (LUAU_UNLIKELY(!!g->cb.onallocate))
     {
-        g->cb.onallocate(L, osize, nsize);
+        g->cb.onallocate(L, result, osize, nsize, memcat, 0, 0);
     }
 
     return result;

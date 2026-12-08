@@ -36,7 +36,7 @@ constexpr size_t kMaxSource = 1024 * 1024;
 constexpr size_t kMaxOutput = 1024 * 1024;
 constexpr size_t kMaxEvents = 2'000;
 constexpr size_t kMaxPending = 8;
-constexpr size_t kExtraSpaceSize = 0xA8;
+constexpr size_t kExtraSpaceSize = 0xB0;
 
 uintptr_t kMaxCapabilities = static_cast<uintptr_t>(~uintptr_t{0});
 
@@ -464,8 +464,9 @@ lua_State* find_lua_state(uint64_t script_context) {
 
     using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
     const auto getter = reinterpret_cast<Getter>(g_config.get_lua_state);
-    uint64_t null = 0;
-    lua_State* state = getter(script_context, &null, &null);
+    uint64_t null_identity = 0;
+    uint64_t null_script = 0;
+    lua_State* state = getter(script_context, &null_identity, &null_script);
     if (!state || !readable(reinterpret_cast<uint64_t>(state), sizeof(lua_State))) return nullptr;
 
     const int stack_size = state->stacksize;

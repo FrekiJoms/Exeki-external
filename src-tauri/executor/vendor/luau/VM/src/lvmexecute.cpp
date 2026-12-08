@@ -216,7 +216,7 @@ static LUAU_NOINLINE void luau_setupcci(lua_State* L, int nresults, StkId fun)
     ci->nresults = nresults;
 
     if (FFlag::LuauClosureUsageCounter)
-        clvalue(fun)->usage++;
+        ;;
 
     L->base = fun + 1;
 
@@ -288,7 +288,7 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     ci->flags = 0;
     ci->nresults = nresults;
     if (FFlag::LuauClosureUsageCounter)
-        ccl->usage++;
+        ;;
 
     L->base = ci->base;
     // Note: L->top is assigned externally
@@ -331,8 +331,7 @@ int luau_precall(lua_State* L, StkId func, int nresults)
 
         if (FFlag::LuauClosureUsageCounter)
         {
-            LUAU_ASSERT(ccl->usage > 0);
-            ccl->usage--;
+            ;;
         }
 
         // copy return values into parent stack (but only up to nresults!), fill the rest with nil
@@ -365,8 +364,7 @@ void luau_poscall(lua_State* L, StkId first)
 
     if (FFlag::LuauClosureUsageCounter)
     {
-        LUAU_ASSERT(clvalue(ci->func)->usage > 0);
-        clvalue(ci->func)->usage--;
+        ;;
     }
 
     // copy return values into parent stack (but only up to nresults!), fill the rest with nil

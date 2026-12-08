@@ -17,7 +17,7 @@ namespace {
 struct Profile {
     uint64_t nilobject = 0x6859078;
     uint64_t dummynode = 0x6858F30;
-    uint64_t get_lua_state = 0x14430F0;
+    uint64_t get_lua_state = 0x1EE7C00;
     uint64_t opcode_table = 0x740D660;
     uint64_t whjs_vtable = 0x71A05F0;
     uint64_t task_scheduler = 0x8F17A58;

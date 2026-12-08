@@ -19,9 +19,12 @@
 // clang-format off
 typedef struct stringtable
 {
-    TString** hash; // 0x0
-    uint32_t nuse; // 0x8
-    int size; // 0xC
+    int size; // 0x00
+    uint32_t nuse; // 0x04
+    uint32_t saltadd; // 0x08
+    uint8_t hashshift; // 0x0C
+    TString** hash; // 0x10
+    uint32_t saltmult; // 0x18
 } stringtable;
 // clang-format on
 
@@ -56,12 +59,17 @@ typedef struct stringtable
 // clang-format off
 typedef struct CallInfo
 {
-    const Instruction* savedpc; // 0x0
-    StkId func; // 0x8
+    Proto* p; // 0x00
+    StkId func; // 0x08
     StkId top; // 0x10
     StkId base; // 0x18
-    int nresults; // 0x20
-    unsigned int flags; // 0x24
+    union
+    {
+        const Instruction* savedpc; // 0x20
+        int errfunc; // 0x20
+    };
+    int nresults; // 0x28
+    unsigned int flags; // 0x2C
 } CallInfo;
 // clang-format on
 
@@ -162,6 +170,9 @@ struct lua_ExecutionCallbacks
         size_t* count
     ); // called to get the execution counter data and count {uint32_t, uint32_t, uint64_t}
     Proto* (*inlinefunction)(lua_State* L, Closure* caller, Closure* target, uint32_t pc); // called when inlining threshold is reached
+    void* reserved1;
+    void* reserved2;
+    void* reserved3;
 };
 
 struct lua_UdataDirectAccessData
@@ -180,49 +191,67 @@ struct lua_UdataDirectAccessData
 // clang-format off
 typedef struct global_State
 {
-    size_t GCthreshold; // 0x0
-    size_t totalbytes; // 0x8
-    GCObject* gray; // 0x10
-    GCObject* grayagain; // 0x18
-    GCObject* weak; // 0x20
-    stringtable strt; // 0x28
-    lua_Alloc frealloc; // 0x38
-    void* ud; // 0x40
-    int gcgoal; // 0x48
-    int gcstepsize; // 0x4C
-    int gcstepmul; // 0x50
-    uint8_t currentwhite; // 0x54
-    uint8_t gcstate; // 0x55
-    struct lua_State* mainthread; // 0x58
-    struct lua_Page* sweepgcopage; // 0x60
-    struct lua_Page* allgcopages; // 0x68
-    struct lua_Page* freegcopages[LUA_SIZECLASSES]; // 0x70
-    struct lua_Page* allpages; // 0x1B0
-    UpVal uvhead; // 0x1B8
-    struct lua_Page* freepages[LUA_SIZECLASSES]; // 0x1E0
-    TString* tmname[TM_N]; // 0x320
-    TString* ttname[LUA_T_COUNT]; // 0x3C8
-    struct LuaTable* mt[LUA_T_COUNT]; // 0x438
-    TValue pseudotemp; // 0x4A8
-    TValue registry; // 0x4B8
-    int registryfree; // 0x4C8
-    lua_Callbacks cb; // 0x4D0
-    uint64_t rngstate; // 0x520
-    uint64_t ptrenckey[4]; // 0x528
-    struct lua_jmpbuf* errorjmp; // 0x548
-    lua_ExecutionCallbacks ecb; // 0x550
-    alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE]; // 0x5A0
-    lua_UdataDirectAccessData udatadirect[UTAG_INTERNAL_LIMIT]; // 0x7A0
-    size_t memcatbytes[LUA_MEMORY_CATEGORIES]; // 0x2C30
-    void (*udatagc[LUA_UTAG_LIMIT])(lua_State*, void*); // 0x3430
-    LuaTable* udatamt[LUA_UTAG_LIMIT]; //  0x3830
-    TString* lightuserdataname[LUA_LUTAG_LIMIT]; // 0x3C30
-    struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT]; // 0x4030
-    GCStats gcstats; // 0x4440
-    uint32_t lastprotoid; // 0x44F8
-#ifdef LUAI_GCMETRICS
-    GCMetrics gcmetrics; // 0x4500
-#endif
+    size_t GCthreshold; // 0x000
+    size_t totalbytes; // 0x008
+    lua_Alloc frealloc; // 0x010
+    void* ud; // 0x018
+    GCObject* gray; // 0x020
+    GCObject* weak; // 0x028
+    GCObject* grayagain; // 0x030
+    int gcgoal; // 0x038
+    int gcstepmul; // 0x03C
+    int gcstepsize; // 0x040
+    uint8_t currentwhite; // 0x044
+    uint8_t gcdisabled; // 0x045
+    uint8_t gcstate; // 0x046
+    uint8_t _pad_gc[1];
+    stringtable strt; // 0x048
+    struct lua_Page* sweepgcopage; // 0x068
+    struct lua_State* mainthread; // 0x070
+    struct lua_Page* allpages; // 0x078
+    struct lua_Page* freepages[LUA_SIZECLASSES]; // 0x080
+    UpVal uvhead; // 0x1C0
+    struct lua_Page* freegcopages[LUA_SIZECLASSES]; // 0x1E8
+    struct lua_Page* allgcopages; // 0x328
+    struct LuaTable* mt[LUA_T_COUNT]; // 0x330
+    TString* tmname[TM_N]; // 0x398
+    TString* ttname[LUA_T_COUNT]; // 0x440
+    uint64_t cagealloc; // 0x4A8 opaque
+    struct lua_Page* allgcopages_cage; // 0x4B0
+    struct lua_Page* sweepgcopage_cage; // 0x4B8
+    struct lua_Page* freegcopages_cage[LUA_SIZECLASSES]; // 0x4C0
+    void* cageud; // 0x600
+    TValue pseudotemp; // 0x608
+    TValue registry; // 0x618
+    int registryfree : 28; // 0x628
+    uint8_t _pad_cb[4];
+    lua_Callbacks cb; // 0x630
+    uint64_t rngstate; // 0x6A0
+    struct lua_jmpbuf* errorjmp; // 0x6A8
+    uint64_t ptrenckey[4]; // 0x6B0
+    lua_ExecutionCallbacks ecb; // 0x6D0
+    alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE]; // 0x730
+    lua_UdataDirectAccessData udatadirect[UTAG_INTERNAL_LIMIT]; // 0x930
+    uint8_t taggedpageset[2688]; // 0x2DC0 opaque
+    int sweeppageset; // 0x3840
+    uint8_t _pad_memcat[4];
+    size_t memcatbytes[LUA_MEMORY_CATEGORIES]; // 0x3848
+    void (*udatagc[LUA_UTAG_LIMIT])(lua_State*, void*); // 0x4048
+    uint64_t udatamark[LUA_UTAG_LIMIT]; // 0x4448 opaque
+    LuaTable* udatamt[LUA_UTAG_LIMIT]; // 0x4848
+    TValue weakregistry; // 0x4C48
+    int weakregistryfree; // 0x4C58
+    int weakregistrytop; // 0x4C5C
+    uint64_t embeddergc; // 0x4C60 opaque
+    TString* lightuserdataname[LUA_LUTAG_LIMIT]; // 0x4C68
+    struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT]; // 0x5068
+    struct Closure* builtinPcall; // 0x54A8
+    struct Closure* builtinXpcall; // 0x54B0
+    uint64_t ptrenckeynew[8]; // 0x54B8
+    bool ptrencactive; // 0x54F8
+    GCStats gcstats; // 0x5500
+    uint32_t lastprotoid; // 0x5598
+    uint32_t lastclassid; // 0x559C
 } global_State;
 // clang-format on
 
@@ -233,29 +262,39 @@ typedef struct global_State
 struct lua_State
 {
     CommonHeader;
-    uint8_t status; // 0x3
-    uint8_t activememcat; // 0x4
-    bool singlestep; // 0x5
-    bool isactive; // 0x6
-    TString* namecall; // 0x8
-    CallInfo* end_ci; // 0x10
-    CallInfo* base_ci; // 0x18
-    global_State* global; // 0x20
-    StkId stack_last; // 0x28
-    CallInfo* ci; // 0x30
-    StkId top; // 0x38
-    StkId base; // 0x40
-    StkId stack; // 0x48
-    GCObject* gclist; // 0x50
-    LuaTable* gt; // 0x58
-    UpVal* openupval; // 0x60
-    RobloxExtraSpace* userdata; // 0x68
-    LSTATE_STACKSIZE_ENC<int> stacksize; // 0x70
-    int size_ci; // 0x74
-    unsigned short nCcalls; // 0x78
-    unsigned short baseCcalls; // 0x7A
-    int cachedslot; // 0x7C
+    uint8_t status; // 0x03
+    uint8_t activememcat; // 0x04
+    uint8_t singlestep; // 0x05
+    bool isactive; // 0x06
+    GCObject* gclist; // 0x08
+    RobloxExtraSpace* userdata; // 0x10
+    unsigned short nCcalls; // 0x18
+    unsigned short baseCcalls; // 0x1A
+    int cachedslot; // 0x1C
+    LuaTable* finalizers; // 0x20
+    LSTATE_STACKSIZE_ENC<int> stacksize; // 0x28
+    int size_ci; // 0x2C
+    TString* namecall; // 0x30
+    CallInfo* ci; // 0x38
+    StkId stack_last; // 0x40
+    global_State* global; // 0x48
+    StkId stack; // 0x50
+    StkId base; // 0x58
+    StkId top; // 0x60
+    CallInfo* end_ci; // 0x68
+    CallInfo* base_ci; // 0x70
+    LuaTable* gt; // 0x78
+    UpVal* openupval; // 0x80
 };
+static_assert(offsetof(lua_State, userdata) == 0x10, "lua_State::userdata offset (0.749)");
+static_assert(offsetof(lua_State, ci) == 0x38, "lua_State::ci offset (0.749)");
+static_assert(offsetof(lua_State, global) == 0x48, "lua_State::global offset (0.749)");
+static_assert(offsetof(lua_State, top) == 0x60, "lua_State::top offset (0.749)");
+static_assert(offsetof(lua_State, gt) == 0x78, "lua_State::gt offset (0.749)");
+static_assert(sizeof(lua_State) == 0x88, "lua_State size (0.749)");
+static_assert(offsetof(global_State, strt) == 0x48, "global_State::strt offset (0.749)");
+static_assert(offsetof(global_State, mainthread) == 0x70, "global_State::mainthread offset (0.749)");
+static_assert(offsetof(global_State, cb) == 0x630, "global_State::cb offset (0.749)");
 // clang-format on
 
 /*

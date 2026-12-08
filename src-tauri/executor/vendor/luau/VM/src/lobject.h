@@ -336,40 +336,46 @@ struct FeedbackVectorSlot
 typedef struct Proto
 {
     CommonHeader;
-    uint8_t maxstacksize; // 0x3
-    uint8_t flags; // 0x4
-    uint8_t numparams; // 0x5
-    uint8_t nups; // 0x6
-    uint8_t is_vararg; // 0x7
-    PROTO_SOURCE_ENC<TString*> source; // 0x8
-    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x10
-    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x18
-    GCObject* gclist; // 0x20
-    void* execdata; // 0x28
-    uintptr_t exectarget; // 0x30
-    const Instruction* codeentry; // 0x38
-    PROTO_USERDATA_ENC<void*> userdata; // 0x40
+    uint8_t flags; // 0x03
+    uint8_t is_vararg; // 0x04
+    uint8_t numparams; // 0x05
+    uint8_t nups; // 0x06
+    uint8_t maxstacksize; // 0x07
+    PROTO_SOURCE_ENC<TString*> source; // 0x08
+    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x10
+    PROTO_USERDATA_ENC<void*> userdata; // 0x18
+    void* execdata; // 0x20
+    uintptr_t exectarget; // 0x28
+    uint8_t execflags; // 0x30
+    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x38
+    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x40
     struct Proto** p; // 0x48
-    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x50
-    PROTO_UPVALUES_ENC<TString**> upvalues; // 0x58
-    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x60
-    TValue* k; // 0x68
-    Instruction* code; // 0x70
-    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x78
-    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x80
-    int linedefined; // 0x88
-    int sizelocvars; // 0x8C
-    int bytecodeid; // 0x90
-    int sizetypeinfo; // 0x94
+    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x50
+    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x58
+    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x60
+    PROTO_UPVALUES_ENC<TString**> upvalues; // 0x68
+    TValue* k; // 0x70
+    Instruction* code; // 0x78
+    int execcount; // 0x80
+    Instruction* codeentry; // 0x88
+    GCObject* gclist; // 0x90
     int sizelineinfo; // 0x98
-    int sizek; // 0x9C
-    int sizep; // 0xA0
-    int sizecode; // 0xA4
-    int sizeupvalues; // 0xA8
-    int linegaplog2; // 0xAC
-    FeedbackVectorSlot* feedbackvec; // 0xB0
-    uint32_t feedbackvecsize; // 0xB8
-    uint32_t funid; // 0xBC
+    int bytecodeid; // 0x9C
+    int linegaplog2; // 0xA0
+    int sizep; // 0xA4
+    int sizek; // 0xA8
+    int sizecode; // 0xAC
+    int sizeupvalues; // 0xB0
+    int linedefined; // 0xB4
+    int sizelocvars; // 0xB8
+    int sizetypeinfo; // 0xBC
+    FeedbackVectorSlot* feedbackvec; // 0xC0
+    uint32_t feedbackvecsize; // 0xC8
+    uint32_t funid; // 0xCC
+    struct Proto* optimized; // 0xD0
+    struct Proto* deoptimized; // 0xD8
+    uint64_t cost; // 0xE0
+    void* lazychunk; // 0xE8 opaque LuauLazyChunk*
 } Proto;
 // clang-format on
 
@@ -417,26 +423,25 @@ typedef struct UpVal
 typedef struct Closure
 {
     CommonHeader;
-    uint8_t stacksize; // 0x3
-    uint8_t nupvalues; // 0x4
-    uint8_t isC; // 0x5
-    uint8_t preload; // 0x6
-    uint64_t usage; // 0x8
-    GCObject* gclist; // 0x10
-    struct LuaTable* env; // 0x18
+    uint8_t isC; // 0x03
+    uint8_t preload; // 0x04
+    uint8_t stacksize; // 0x05
+    uint8_t nupvalues; // 0x06
+    GCObject* gclist; // 0x08
+    struct LuaTable* env; // 0x10
     union
     {
         struct
         {
-            lua_CFunction f; // 0x20
-            CLOSURE_CONT_ENC<lua_Continuation> cont; // 0x28
-            CLOSURE_DEBUGNAME_ENC<const char*> debugname; // 0x30
-            TValue upvals[1]; // 0x38
+            lua_CFunction f; // 0x18
+            CLOSURE_CONT_ENC<lua_Continuation> cont; // 0x20
+            TString* debugname; // 0x28
+            TValue upvals[1]; // 0x30
         } c;
         struct
         {
-            struct Proto* p; // 0x20
-            TValue uprefs[1]; // 0x28
+            struct Proto* p; // 0x18
+            TValue uprefs[1]; // 0x20
         } l;
     };
 } Closure;
@@ -488,22 +493,28 @@ typedef struct LuaNode
 typedef struct LuaTable
 {
     CommonHeader;
-    uint8_t tmcache; // 0x3
-    uint8_t lsizenode; // 0x4
-    uint8_t readonly; // 0x5
-    uint8_t nodemask8; // 0x6
-    uint8_t safeenv; // 0x7
-    int sizearray; // 0x8
+    uint8_t safeenv; // 0x03
+    uint8_t readonly; // 0x04
+    uint8_t nodemask8; // 0x05
+    uint8_t tmcache; // 0x06
+    uint8_t lsizenode; // 0x07
+    int sizearray; // 0x08
     union
     {
-        int lastfree; // 0xC
-        int aboundary; // 0xC
+        int lastfree; // 0x0C
+        int aboundary; // 0x0C
     };
-    LuaNode* node; // 0x10
-    TValue* array; // 0x18
-    struct LuaTable* metatable; // 0x20
+    struct LuaTable* metatable; // 0x10
+    LuaNode* node; // 0x18
+    TValue* array; // 0x20
     GCObject* gclist; // 0x28
 } LuaTable;
+static_assert(offsetof(Proto, userdata) == 0x18, "Proto::userdata offset (0.749)");
+static_assert(offsetof(Proto, p) == 0x48, "Proto::p offset (0.749)");
+static_assert(offsetof(Closure, env) == 0x10, "Closure::env offset (0.749)");
+static_assert(offsetof(LuaTable, lsizenode) == 0x07, "LuaTable::lsizenode offset (0.749)");
+static_assert(offsetof(LuaTable, node) == 0x18, "LuaTable::node offset (0.749)");
+static_assert(offsetof(LuaTable, array) == 0x20, "LuaTable::array offset (0.749)");
 // clang-format on
 
 typedef struct LuauClass

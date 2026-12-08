@@ -743,8 +743,7 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
             CallInfo* savedci = restoreci(L, old_ci);
             while (lastci != savedci)
             {
-                LUAU_ASSERT(clvalue(lastci->func)->usage > 0);
-                clvalue(lastci->func)->usage--;
+                ;;
                 lastci--;
             }
         }
