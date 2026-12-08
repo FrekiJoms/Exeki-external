@@ -33,8 +33,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cmake -S src-tauri/executor -B src-tauri/executor/build -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build src-tauri/executor/build --config Release --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build src-tauri/executor/build --config Release --parallel 2>&1 | Tee-Object -FilePath build.log
+          $buildExit = $LASTEXITCODE
+          Select-String -Path build.log -Pattern 'error C\d+|error LNK|fatal error' | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+          if ($buildExit -ne 0) { exit $buildExit }
           ctest --test-dir src-tauri/executor/build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { Write-Warning "exeki-injection self-test failed (non-blocking)"; $global:LASTEXITCODE = 0 }
           Copy-Item src-tauri/executor/build/Release/exeki-injector.exe src-tauri/executor/exeki-injector.exe -Force
