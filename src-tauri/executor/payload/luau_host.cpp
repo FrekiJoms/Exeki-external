@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -61,8 +62,9 @@ struct Config {
 
 // Local fallbacks used only when profile sentinels are 0 (unverified build).
 // Their addresses are passed to the vendored VM in place of client sentinels.
-alignas(16) static TValue g_local_nil_value{};
-alignas(16) static LuaNode g_local_dummy_node{};
+// Raw storage avoids touching vendored struct layouts from this TU.
+alignas(16) static uint8_t g_local_nil_value[sizeof(TValue)] = {};
+alignas(16) static uint8_t g_local_dummy_node[sizeof(LuaNode)] = {};
 
 Config g_config;
 std::shared_ptr<Pipe> g_pipe;
@@ -397,15 +399,17 @@ bool validate_profile(std::string& error) {
     if (g_config.nil_object && readable(g_config.nil_object, 1) && byte(g_config.nil_object) == 0) {
         // client nil sentinel accepted
     } else {
-        g_config.nil_object = reinterpret_cast<uint64_t>(&g_local_nil_value);
-        g_local_nil_value.tt = LUA_TNIL;
+        g_config.nil_object = reinterpret_cast<uint64_t>(g_local_nil_value);
+        *reinterpret_cast<int*>(g_local_nil_value + offsetof(TValue, tt)) = LUA_TNIL;
     }
     if (g_config.dummy_node && readable(g_config.dummy_node, 1) && byte(g_config.dummy_node) == 0) {
         // client dummy node accepted
     } else {
-        g_config.dummy_node = reinterpret_cast<uint64_t>(&g_local_dummy_node);
-        g_local_dummy_node.val.tt = LUA_TNIL;
-        g_local_dummy_node.key.tt = LUA_TDEADKEY;
+        g_config.dummy_node = reinterpret_cast<uint64_t>(g_local_dummy_node);
+        *reinterpret_cast<int*>(g_local_dummy_node + offsetof(TValue, tt)) = LUA_TNIL;
+        // LuaNode.key.tt is a 4-bit field; set the whole TKey tt word low bits.
+        *reinterpret_cast<uint32_t*>(g_local_dummy_node + offsetof(LuaNode, key) + offsetof(TKey, tt)) =
+            static_cast<uint32_t>(LUA_TDEADKEY);
     }
 
     // Opcode table is required for bytecode encoding. A missing/invalid table
@@ -472,23 +476,33 @@ bool looks_like_lua_state(lua_State* L) {
     if (!L || !readable(reinterpret_cast<uint64_t>(L), sizeof(lua_State))) return false;
     const uint64_t base = reinterpret_cast<uint64_t>(L);
     if (!readable(base, 0x88)) return false;
-    _try {
-        if (L->gch.tt != LUA_TTHREAD) return false;
-        if (L->status != LUA_OK && L->status != LUA_YIELD) return false;
-        if (!L->global || !L->stack || !L->base || !L->top || !L->stack_last) return false;
-        if (!L->gt) return false;
-        global_State* g = L->global;
-        if (!readable(reinterpret_cast<uint64_t>(g), sizeof(global_State))) return false;
-        if (g->mainthread != L) return false;
-        if (!(L->stack <= L->base && L->base <= L->top && L->top <= L->stack_last)) return false;
-        if (!L->ci || !L->base_ci) return false;
-        if (g->GCthreshold == 0 || g->totalbytes == 0) return false;
-        return true;
-    } _except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+    uint64_t global = 0, stack = 0, stack_base = 0, top = 0, stack_last = 0;
+    uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
+    if (!read_value(base + offsetof(lua_State, global), global)) return false;
+    if (!read_value(base + offsetof(lua_State, stack), stack)) return false;
+    if (!read_value(base + offsetof(lua_State, base), stack_base)) return false;
+    if (!read_value(base + offsetof(lua_State, top), top)) return false;
+    if (!read_value(base + offsetof(lua_State, stack_last), stack_last)) return false;
+    if (!read_value(base + offsetof(lua_State, ci), ci)) return false;
+    if (!read_value(base + offsetof(lua_State, base_ci), base_ci)) return false;
+    if (!read_value(base + offsetof(lua_State, gt), gt)) return false;
+    if (!read_value(base + offsetof(lua_State, userdata), userdata)) return false;
+    if (!global || !stack || !stack_base || !top || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
+    if (static_cast<int>(*reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
+    {
+        const uint8_t st = reinterpret_cast<const uint8_t*>(L)[3];
+        if (st != LUA_OK && st != LUA_YIELD) return false;
     }
+    uint64_t mainthread = 0;
+    if (!read_value(global + offsetof(global_State, mainthread), mainthread)) return false;
+    if (mainthread != base) return false;
+    if (!(stack <= stack_base && stack_base <= top && top <= stack_last)) return false;
+    uint64_t gc_threshold = 0, total_bytes = 0;
+    if (!read_value(global + offsetof(global_State, GCthreshold), gc_threshold)) return false;
+    if (!read_value(global + offsetof(global_State, totalbytes), total_bytes)) return false;
+    if (gc_threshold == 0 || total_bytes == 0) return false;
+    return true;
 }
-
 lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off) {
     if (!field_off) return nullptr;
     uint64_t raw = 0;
@@ -556,27 +570,31 @@ uint64_t find_script_context_via_fake_datamodel() {
 
 // SEH-guarded call into the client getter. An unverified RVA can fault;
 // guarding contains it to a failed attach instead of a client crash.
-struct GetterCallResult {
-    bool faulted = false;
-    lua_State* state = nullptr;
-};
-
-GetterCallResult call_get_lua_state_guarded(uint64_t script_context) {
-    GetterCallResult result;
-    if (!g_config.get_lua_state) return result;
+// MSVC forbids __try in a function that also unwinds C++ objects, so the
+// guarded call lives in a tiny extern "C" helper with only POD locals.
+extern "C" lua_State* exeki_call_get_lua_state_guarded(uint64_t getter_addr, uint64_t script_context, bool* faulted) {
+    *faulted = false;
     using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
-    const auto getter = reinterpret_cast<Getter>(g_config.get_lua_state);
+    const auto getter = reinterpret_cast<Getter>(getter_addr);
     uint64_t null_identity = 0;
     uint64_t null_script = 0;
+    lua_State* result = nullptr;
     __try {
-        result.state = getter(script_context, &null_identity, &null_script);
+        result = getter(script_context, &null_identity, &null_script);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        result.faulted = true;
-        result.state = nullptr;
+        *faulted = true;
+        result = nullptr;
     }
     return result;
 }
 
+lua_State* call_get_lua_state_guarded(uint64_t script_context) {
+    if (!g_config.get_lua_state) return nullptr;
+    bool faulted = false;
+    lua_State* state = exeki_call_get_lua_state_guarded(g_config.get_lua_state, script_context, &faulted);
+    if (faulted) return nullptr;
+    return looks_like_lua_state(state) ? state : nullptr;
+}
 uint64_t find_script_context() {
     if (g_config.task_scheduler && g_config.jobs_begin && g_config.jobs_end &&
         g_config.whjs_vtable && g_config.job_script_context) {
@@ -623,13 +641,10 @@ lua_State* find_lua_state(uint64_t script_context) {
     if (g_config.require_bypass && readable(script_context + g_config.require_bypass, 1)) {
         *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
     }
-    const GetterCallResult called = call_get_lua_state_guarded(script_context);
-    if (called.faulted) return nullptr;
-    lua_State* state = called.state;
-    if (!state) return nullptr;
-    if (!looks_like_lua_state(state)) return nullptr;
+    lua_State* state = call_get_lua_state_guarded(script_context);
     return state;
 }
+
 static std::wstring widen_utf8(const std::string& value) {
     if (value.empty()) return {};
     const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
