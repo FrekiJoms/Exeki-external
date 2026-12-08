@@ -861,6 +861,11 @@ public:
     }
 
     bool create_thread(uint64_t& thread, uint64_t& anchor, std::string& error) {
+        // Fail closed: the previously probed 0.749 target was not verified as luaE_newthread/lua_newthread.
+        // Calling an unknown function inside Roblox can crash the client; do not hammer/corrupt it.
+        error = "Creating a Roblox Lua thread is disabled: real luaE_newthread/lua_newthread RVA + calling convention are not verified for this 0.749 build.";
+        return false;
+
         // Read root top before the call so we can locate a thread pushed by lua_newthread.
         uint64_t old_top = 0;
         if (!read_at(g_root + kStateTop, old_top) || !old_top) {
@@ -1958,12 +1963,10 @@ bool initialize_process(const Profile& profile, std::string& error) {
         }
     }
 
-    if (!use_profile_rva("luaE_newthread", profile.lua_newthread, g_newthread, used_profile_rva, error)) {
-        return false;
-    }
-    if (!used_profile_rva && !resolve_signature("luaE_newthread", newthread_sigs, g_newthread, error)) {
-        return false;
-    }
+    // Creating a new Lua thread is disabled until the real 0.749 luaE_newthread /
+    // lua_newthread target + calling convention are verified. Do not use stale scans.
+    g_newthread = 0;
+    (void)newthread_sigs;
 
     g_nt_continue = exeki::remote_proc_address(g_process, g_modules, "ntdll.dll", "NtContinue", error);
     if (!g_nt_continue) return false;
