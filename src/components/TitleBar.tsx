@@ -1,4 +1,4 @@
-import { CircleHelp, Copy, Minus, Square, X } from "lucide-react";
+import { Copy, Minus, Square, X } from "lucide-react";
 import { BrandMark } from "./BrandMark";
 import { runtimeCopy, type RuntimeMode } from "../lib/runtimeCopy";
 
@@ -57,7 +57,7 @@ export function TitleBar({
           className="runtime-chip"
           data-mode={mode}
           aria-haspopup="dialog"
-          title={`${copy.chip} — ${copy.limits}`}
+          title={copy.chip}
           onClick={onOpenRuntime}
         >
           <span className="runtime-dot" aria-hidden="true" />
@@ -68,16 +68,6 @@ export function TitleBar({
       </div>
 
       <div className="titlebar-right">
-        <button
-          type="button"
-          className="icon-btn titlebar-help"
-          aria-label="About Exeki External"
-          title="About Exeki External"
-          onClick={onAbout}
-        >
-          <CircleHelp size={16} />
-        </button>
-
         {desktop ? (
           <div className="window-controls">
             <button type="button" className="window-btn" aria-label="Minimize" title="Minimize" onClick={onMinimize}>

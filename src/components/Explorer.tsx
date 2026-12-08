@@ -1,6 +1,5 @@
 import { memo, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
-  ChevronDown,
   ChevronRight,
   FileCode2,
   Folder,
@@ -10,8 +9,6 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { baseName, prettyPath } from "../lib/format";
-import type { RuntimeMode } from "../lib/runtimeCopy";
-import { runtimeCopy } from "../lib/runtimeCopy";
 import type { TreeEntry } from "../types";
 import { BrandMark } from "./BrandMark";
 
@@ -33,7 +30,6 @@ type ExplorerProps = {
   error: string;
   activePath: string | null;
   recentWorkspaces: string[];
-  mode: RuntimeMode;
   onOpenWorkspace: () => void;
   onOpenRecentWorkspace: (path: string) => void;
   onOpenFile: (path: string) => void;
@@ -48,7 +44,6 @@ export const Explorer = memo(function Explorer({
   error,
   activePath,
   recentWorkspaces,
-  mode,
   onOpenWorkspace,
   onOpenRecentWorkspace,
   onOpenFile,
@@ -61,7 +56,6 @@ export const Explorer = memo(function Explorer({
 
   const roots = buildTree(rootOpen ? files : []);
   const rows = flattenTree(roots, collapsed);
-  const copy = runtimeCopy[mode];
 
   const toggleFolder = (path: string) => {
     setCollapsed((current) => {
@@ -169,7 +163,7 @@ export const Explorer = memo(function Explorer({
           title={workspace || "Open a workspace"}
           onClick={() => setRootOpen((value) => !value)}
         >
-          {rootOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <ChevronRight size={14} className={`tree-chevron-icon ${rootOpen ? "is-open" : ""}`} />
           <Folder size={14} />
           <span>{workspace ? baseName(workspace) : "No workspace"}</span>
         </button>
@@ -193,16 +187,15 @@ export const Explorer = memo(function Explorer({
           </div>
         ) : !workspace ? (
           <div className="explorer-welcome">
-            <BrandMark size={38} className="explorer-mark" />
-            <strong>Open a Luau workspace</strong>
-            <span>Choose a folder to browse `.luau` files, or start with the open editor tab.</span>
+            <BrandMark size={36} className="explorer-mark" />
+            <strong>No workspace open</strong>
             <button type="button" className="btn btn-primary btn-sm" onClick={onOpenWorkspace}>
               <FolderOpen size={14} />
-              Open workspace
+              Open folder
             </button>
             {recentWorkspaces.length ? (
               <div className="recent-list">
-                <span className="menu-label">Recent workspaces</span>
+                <span className="menu-label">Recent</span>
                 {recentWorkspaces.slice(0, 4).map((path) => (
                   <button
                     key={path}
@@ -220,7 +213,7 @@ export const Explorer = memo(function Explorer({
           </div>
         ) : error ? (
           <div className="explorer-error" role="alert">
-            <strong>Could not load this workspace</strong>
+            <strong>Could not load workspace</strong>
             <span>{error}</span>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onRefresh}>
               <RefreshCw size={13} />
@@ -232,8 +225,7 @@ export const Explorer = memo(function Explorer({
             <span className="tree-empty-mark">
               <FileCode2 size={18} />
             </span>
-            <strong>No Luau files yet</strong>
-            <span>Save a `.luau` file into this folder to see it here.</span>
+            <strong>No Luau files</strong>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onRefresh}>
               <RefreshCw size={13} />
               Refresh
@@ -270,7 +262,9 @@ export const Explorer = memo(function Explorer({
                   }}
                 >
                   <span className="tree-chevron" aria-hidden="true">
-                    {folder ? (expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
+                    {folder ? (
+                      <ChevronRight size={13} className={`tree-chevron-icon ${expanded ? "is-open" : ""}`} />
+                    ) : null}
                   </span>
                   {folder ? (
                     expanded ? <FolderOpen size={14} /> : <Folder size={14} />
@@ -283,16 +277,6 @@ export const Explorer = memo(function Explorer({
             })}
           </div>
         )}
-      </div>
-
-      <div className="explorer-footer">
-        <span className="footer-label">Runtime APIs</span>
-        <div className="api-chips">
-          {copy.apis.map((api) => (
-            <span key={api} className="api-chip">{api}</span>
-          ))}
-        </div>
-        <span className="api-note" title={copy.description}>{copy.limits}</span>
       </div>
     </div>
   );

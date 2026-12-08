@@ -78,6 +78,8 @@ export type Settings = {
   autoScroll: boolean;
   timestamps: boolean;
   clearOnRun: boolean;
+  saveBeforeRun: boolean;
+  openOutputOnRun: boolean;
   reducedMotion: "system" | "reduce" | "full";
   density: "comfortable" | "compact";
 };

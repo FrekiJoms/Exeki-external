@@ -1,7 +1,7 @@
+import { useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { Modal } from "./Modal";
 import { ShortcutList } from "./KeyboardShortcuts";
-import { DEFAULT_SETTINGS } from "../lib/settings";
 import { prettyPath } from "../lib/format";
 import type { Settings } from "../types";
 
@@ -51,13 +51,11 @@ export function SettingsDialog({
       <section className="settings-section" aria-labelledby="settings-editor">
         <div className="settings-heading">
           <h3 id="settings-editor">Editor</h3>
-          <span>Monaco · Luau</span>
         </div>
 
         <div className="settings-row">
           <div className="settings-label">
             <span>Font size</span>
-            <span className="field-help">11–22 px. Synced with the desktop preference store.</span>
           </div>
           <div className="range-control">
             <input
@@ -76,7 +74,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Tab size</span>
-            <span className="field-help">Indentation width in spaces.</span>
           </div>
           <Segmented
             value={String(settings.tabSize)}
@@ -89,7 +86,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Word wrap</span>
-            <span className="field-help">Wrap long lines at the editor viewport.</span>
           </div>
           <Segmented
             value={settings.wordWrap}
@@ -103,7 +99,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Minimap</span>
-            <span className="field-help">Show the compact file overview.</span>
           </div>
           <Switch checked={settings.minimap} onChange={(checked) => onChange({ minimap: checked })} label="Minimap" />
         </div>
@@ -111,7 +106,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Line numbers</span>
-            <span className="field-help">Show the gutter line numbers.</span>
           </div>
           <Switch
             checked={settings.lineNumbers}
@@ -123,14 +117,45 @@ export function SettingsDialog({
 
       <section className="settings-section" aria-labelledby="settings-output">
         <div className="settings-heading">
-          <h3 id="settings-output">Output</h3>
-          <span>Console behavior</span>
+          <h3 id="settings-output">Run & Output</h3>
+        </div>
+
+        <div className="settings-row" title="Auto-save existing workspace files before running">
+          <div className="settings-label">
+            <span>Save before run</span>
+          </div>
+          <Switch
+            checked={settings.saveBeforeRun}
+            onChange={(checked) => onChange({ saveBeforeRun: checked })}
+            label="Save before run"
+          />
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-label">
+            <span>Open output on run</span>
+          </div>
+          <Switch
+            checked={settings.openOutputOnRun}
+            onChange={(checked) => onChange({ openOutputOnRun: checked })}
+            label="Open output on run"
+          />
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-label">
+            <span>Clear output on run</span>
+          </div>
+          <Switch
+            checked={settings.clearOnRun}
+            onChange={(checked) => onChange({ clearOnRun: checked })}
+            label="Clear output on run"
+          />
         </div>
 
         <div className="settings-row">
           <div className="settings-label">
             <span>Auto-scroll</span>
-            <span className="field-help">Follow new output unless you scroll up.</span>
           </div>
           <Switch checked={settings.autoScroll} onChange={(checked) => onChange({ autoScroll: checked })} label="Auto-scroll" />
         </div>
@@ -138,7 +163,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Timestamps</span>
-            <span className="field-help">Show the local time beside each line.</span>
           </div>
           <Switch
             checked={settings.timestamps}
@@ -146,30 +170,16 @@ export function SettingsDialog({
             label="Timestamps"
           />
         </div>
-
-        <div className="settings-row">
-          <div className="settings-label">
-            <span>Clear output before each run</span>
-            <span className="field-help">Keep the console focused on the current run.</span>
-          </div>
-          <Switch
-            checked={settings.clearOnRun}
-            onChange={(checked) => onChange({ clearOnRun: checked })}
-            label="Clear output before each run"
-          />
-        </div>
       </section>
 
       <section className="settings-section" aria-labelledby="settings-appearance">
         <div className="settings-heading">
           <h3 id="settings-appearance">Appearance</h3>
-          <span>Layout and motion</span>
         </div>
 
         <div className="settings-row">
           <div className="settings-label">
             <span>Density</span>
-            <span className="field-help">Adjusts row height and spacing across the shell.</span>
           </div>
           <Segmented
             value={settings.density}
@@ -183,7 +193,6 @@ export function SettingsDialog({
         <div className="settings-row">
           <div className="settings-label">
             <span>Motion</span>
-            <span className="field-help">System follows the Windows reduced-motion setting.</span>
           </div>
           <select
             className="select"
@@ -201,22 +210,19 @@ export function SettingsDialog({
       <section className="settings-section" aria-labelledby="settings-workspace">
         <div className="settings-heading">
           <h3 id="settings-workspace">Workspace</h3>
-          <span title={workspace || undefined}>{workspace ? prettyPath(workspace) : "No workspace open"}</span>
+          <span title={workspace || undefined}>{workspace ? prettyPath(workspace) : "None"}</span>
         </div>
         <div className="settings-row">
           <div className="settings-label">
             <span>Current folder</span>
-            <span className="field-help" title={workspace || undefined}>
-              {workspace || "Open a folder to browse .luau and .lua files."}
-            </span>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenWorkspace}>
-            Open workspace
+            Open folder
           </button>
         </div>
         {recentWorkspaces.length ? (
           <div className="settings-recent">
-            <span className="menu-label">Recent workspaces</span>
+            <span className="menu-label">Recent</span>
             {recentWorkspaces.slice(0, 5).map((path) => (
               <button
                 key={path}
@@ -236,11 +242,6 @@ export function SettingsDialog({
         <summary>Keyboard shortcuts</summary>
         <ShortcutList />
       </details>
-
-      <p className="settings-note">
-        Defaults: {DEFAULT_SETTINGS.fontSize}px editor text, no minimap, word wrap off. UI preferences
-        are stored locally in this app.
-      </p>
     </Modal>
   );
 }
@@ -254,17 +255,22 @@ function Switch({
   onChange: (checked: boolean) => void;
   label: string;
 }) {
+  const [interacted, setInteracted] = useState(false);
+
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      className={`switch ${checked ? "is-on" : ""}`}
-      onClick={() => onChange(!checked)}
+      data-on={checked ? "true" : "false"}
+      className={`switch t-toggle ${checked ? "is-on" : ""} ${interacted ? "is-init" : ""}`}
+      onClick={() => {
+        setInteracted(true);
+        onChange(!checked);
+      }}
     >
-      <span className="switch-thumb" />
-      <span className="switch-label">{checked ? "On" : "Off"}</span>
+      <span className="switch-thumb t-toggle-thumb" />
     </button>
   );
 }

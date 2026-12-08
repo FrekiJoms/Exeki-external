@@ -11,6 +11,8 @@ export const DEFAULT_SETTINGS: Settings = {
   autoScroll: true,
   timestamps: true,
   clearOnRun: false,
+  saveBeforeRun: false,
+  openOutputOnRun: true,
   reducedMotion: "system",
   density: "comfortable",
 };
@@ -29,6 +31,8 @@ function normalize(candidate: Partial<Settings>): Settings {
     autoScroll: Boolean(merged.autoScroll),
     timestamps: Boolean(merged.timestamps),
     clearOnRun: Boolean(merged.clearOnRun),
+    saveBeforeRun: Boolean(merged.saveBeforeRun),
+    openOutputOnRun: Boolean(merged.openOutputOnRun),
     reducedMotion: ["system", "reduce", "full"].includes(merged.reducedMotion)
       ? merged.reducedMotion
       : DEFAULT_SETTINGS.reducedMotion,

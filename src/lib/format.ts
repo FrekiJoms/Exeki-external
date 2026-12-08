@@ -41,6 +41,27 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+export function isReducedMotion(): boolean {
+  if (typeof document === "undefined") return false;
+  const setting = document.documentElement.dataset.motion;
+  if (setting === "reduce") return true;
+  if (setting === "full") return false;
+  return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function readMotionMs(token: string, fallbackMs: number): number {
+  if (isReducedMotion()) return 0;
+  try {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+    if (!raw) return fallbackMs;
+    const numeric = parseFloat(raw);
+    if (!Number.isFinite(numeric)) return fallbackMs;
+    return raw.endsWith("ms") || !raw.endsWith("s") ? numeric : numeric * 1000;
+  } catch {
+    return fallbackMs;
+  }
+}
+
 export function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
   try {
     const raw = window.localStorage.getItem(key);

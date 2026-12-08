@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
+import { readMotionMs } from "../lib/format";
 import type { Toast } from "../types";
 
 const icons = {
@@ -26,18 +27,40 @@ export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
 
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number) => void }) {
   const [paused, setPaused] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const dismissedRef = useRef(false);
+  const leaveTimerRef = useRef<number | null>(null);
   const Icon = icons[toast.severity];
 
+  const dismiss = useCallback(() => {
+    if (dismissedRef.current) return;
+    dismissedRef.current = true;
+    const delay = readMotionMs("--toast-close-dur", 220);
+    if (delay <= 0) {
+      onDismiss(toast.id);
+      return;
+    }
+    setLeaving(true);
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null;
+      onDismiss(toast.id);
+    }, delay);
+  }, [onDismiss, toast.id]);
+
+  useEffect(() => () => {
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+  }, []);
+
   useEffect(() => {
-    if (toast.severity === "error" || paused) return;
+    if (toast.severity === "error" || paused || leaving) return;
     const lifetime = toast.severity === "warning" ? 7000 : 4200;
-    const timer = window.setTimeout(() => onDismiss(toast.id), lifetime);
+    const timer = window.setTimeout(dismiss, lifetime);
     return () => window.clearTimeout(timer);
-  }, [onDismiss, paused, toast.id, toast.severity]);
+  }, [dismiss, leaving, paused, toast.severity]);
 
   return (
     <div
-      className={`toast toast-${toast.severity}`}
+      className={`toast toast-${toast.severity} ${leaving ? "is-leaving" : ""}`}
       role={toast.severity === "error" ? "alert" : "status"}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
@@ -52,7 +75,7 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
           className="toast-action"
           onClick={() => {
             toast.action?.run();
-            onDismiss(toast.id);
+            dismiss();
           }}
         >
           {toast.action.label}
@@ -62,7 +85,7 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
         type="button"
         className="toast-close"
         aria-label="Dismiss notification"
-        onClick={() => onDismiss(toast.id)}
+        onClick={dismiss}
       >
         <X size={13} />
       </button>

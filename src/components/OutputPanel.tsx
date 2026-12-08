@@ -3,29 +3,25 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
+  CheckCircle2,
   Copy,
   Search,
-  ShieldCheck,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
-import { runtimeCopy, type RuntimeMode } from "../lib/runtimeCopy";
 import { writeClipboard } from "../lib/format";
 import type { OutputLine, Settings } from "../types";
 
 type OutputPanelProps = {
   output: OutputLine[];
   trimmedCount: number;
-  running: boolean;
-  mode: RuntimeMode;
   settings: Settings;
   activeView: "console" | "problems";
   onViewChange: (view: "console" | "problems") => void;
   onClose: () => void;
   onClear: () => void;
   onRevealProblem: (line: OutputLine) => void;
-  onOpenRuntime: () => void;
   onNotify: (message: string, severity?: "info" | "success" | "warning" | "error") => void;
 };
 
@@ -37,15 +33,12 @@ type ProblemEntry = {
 export const OutputPanel = memo(function OutputPanel({
   output,
   trimmedCount,
-  running,
-  mode,
   settings,
   activeView,
   onViewChange,
   onClose,
   onClear,
   onRevealProblem,
-  onOpenRuntime,
   onNotify,
 }: OutputPanelProps) {
   const [query, setQuery] = useState("");
@@ -53,7 +46,6 @@ export const OutputPanel = memo(function OutputPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
   const [lockedToBottom, setLockedToBottom] = useState(false);
-  const copy = runtimeCopy[mode];
 
   const problems = useMemo<ProblemEntry[]>(
     () =>
@@ -204,15 +196,6 @@ export const OutputPanel = memo(function OutputPanel({
               {errorCount} error{errorCount === 1 ? "" : "s"} · {warningCount} warning{warningCount === 1 ? "" : "s"}
             </span>
           )}
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Runtime session"
-            title={`${copy.chip} — ${copy.limits}`}
-            onClick={onOpenRuntime}
-          >
-            <ShieldCheck size={14} aria-hidden="true" />
-          </button>
           <span className="output-actions-divider" aria-hidden="true" />
           <button type="button" className="icon-btn" aria-label="Hide output panel" title="Hide output (Ctrl+J)" onClick={onClose}>
             <X size={15} aria-hidden="true" />
@@ -220,7 +203,7 @@ export const OutputPanel = memo(function OutputPanel({
         </div>
       </div>
 
-      {activeView === "console" && (filterOpen || trimmedCount > 0 || output.length > 0) ? (
+      {activeView === "console" && (filterOpen || trimmedCount > 0 || Boolean(query)) ? (
         <div className="output-tools">
           {filterOpen ? (
             <label className="console-filter">
@@ -319,10 +302,9 @@ export const OutputPanel = memo(function OutputPanel({
               <span className="console-empty-icon">
                 <Terminal size={18} aria-hidden="true" />
               </span>
-              <strong>Output appears here</strong>
-              <span>{copy.privacy}</span>
+              <strong>No output yet</strong>
               <span className="console-hint">
-                Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to run the active file
+                Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to run
               </span>
             </div>
           )
@@ -359,10 +341,9 @@ export const OutputPanel = memo(function OutputPanel({
         ) : (
           <div className="console-empty problem-empty">
             <span className="console-empty-icon">
-              <ShieldCheck size={18} aria-hidden="true" />
+              <CheckCircle2 size={18} aria-hidden="true" />
             </span>
-            <strong>No problems detected</strong>
-            <span>Compile errors, runtime errors, and warnings from your runs will be listed here.</span>
+            <strong>No problems</strong>
           </div>
         )}
       </div>
@@ -373,14 +354,6 @@ export const OutputPanel = memo(function OutputPanel({
           Jump to latest
         </button>
       ) : null}
-
-      <div className="output-status">
-        <span className={`status-dot ${running ? "pulse" : ""}`} aria-hidden="true" />
-        <span>{running ? `Running · ${copy.chip}` : copy.chip}</span>
-        <span className="output-status-right" title={copy.description}>
-          {copy.limits}
-        </span>
-      </div>
     </section>
   );
 });

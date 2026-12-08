@@ -1,19 +1,16 @@
-import { memo, useEffect, useState } from "react";
-import { ChevronDown, Clock3, Cpu, Folder, FolderOpen, Search, Save, Settings2 } from "lucide-react";
-import { baseName, prettyPath } from "../lib/format";
-import type { RuntimeMode } from "../lib/runtimeCopy";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, Clock3, Folder, FolderOpen, Search, Save, Settings2 } from "lucide-react";
+import { baseName, prettyPath, readMotionMs } from "../lib/format";
 
 type WorkspaceBarProps = {
   workspace: string;
   recentWorkspaces: string[];
   activeName: string | null;
   activeDirty: boolean;
-  mode: RuntimeMode;
   onOpenWorkspace: () => void;
   onOpenRecentWorkspace: (path: string) => void;
   onOpenFile: () => void;
   onSave: () => void;
-  onOpenRuntime: () => void;
   onQuickOpen: () => void;
   onOpenSettings: () => void;
 };
@@ -23,29 +20,56 @@ export const WorkspaceBar = memo(function WorkspaceBar({
   recentWorkspaces,
   activeName,
   activeDirty,
-  mode,
   onOpenWorkspace,
   onOpenRecentWorkspace,
   onOpenFile,
   onSave,
-  onOpenRuntime,
   onQuickOpen,
   onOpenSettings,
 }: WorkspaceBarProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuState, setMenuState] = useState<"closed" | "open" | "closing">("closed");
+  const closeTimerRef = useRef<number | null>(null);
   const name = workspace ? baseName(workspace) : "Open workspace";
 
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const openMenu = useCallback(() => {
+    clearCloseTimer();
+    setMenuState("open");
+  }, [clearCloseTimer]);
+
+  const closeMenu = useCallback(() => {
+    clearCloseTimer();
+    setMenuState((current) => {
+      if (current === "closed") return current;
+      const delay = readMotionMs("--dropdown-close-dur", 150);
+      if (delay <= 0) return "closed";
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        setMenuState("closed");
+      }, delay);
+      return "closing";
+    });
+  }, [clearCloseTimer]);
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer]);
+
   useEffect(() => {
-    if (!menuOpen) return;
+    if (menuState !== "open") return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key === "Escape") closeMenu();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [menuOpen]);
+  }, [menuState, closeMenu]);
 
   const pickWorkspace = () => {
-    setMenuOpen(false);
+    closeMenu();
     onOpenWorkspace();
   };
 
@@ -56,19 +80,26 @@ export const WorkspaceBar = memo(function WorkspaceBar({
           type="button"
           className="workspace-crumb"
           aria-haspopup="menu"
-          aria-expanded={menuOpen}
+          aria-expanded={menuState === "open"}
           title={workspace || "Open a workspace"}
-          onClick={() => setMenuOpen((value) => !value)}
+          onClick={() => (menuState === "open" ? closeMenu() : openMenu())}
         >
           <Folder size={15} />
           <span>{name}</span>
-          <ChevronDown size={13} className="crumb-chevron" />
+          <ChevronDown size={13} className={`crumb-chevron ${menuState === "open" ? "is-open" : ""}`} />
         </button>
 
-        {menuOpen ? (
+        {menuState !== "closed" ? (
           <>
-            <div className="popover-backdrop" onPointerDown={() => setMenuOpen(false)} />
-            <div className="popover workspace-menu" role="menu" aria-label="Workspace">
+            {menuState === "open" ? (
+              <div className="popover-backdrop" onPointerDown={closeMenu} />
+            ) : null}
+            <div
+              className={`popover workspace-menu t-dropdown ${menuState === "open" ? "is-open" : "is-closing"}`}
+              data-origin="top-left"
+              role="menu"
+              aria-label="Workspace"
+            >
               <span className="menu-label">Workspace</span>
               <button type="button" role="menuitem" className="menu-item" onClick={pickWorkspace}>
                 <FolderOpen size={14} />
@@ -86,7 +117,7 @@ export const WorkspaceBar = memo(function WorkspaceBar({
                       className="menu-item menu-item-path"
                       title={path}
                       onClick={() => {
-                        setMenuOpen(false);
+                        closeMenu();
                         onOpenRecentWorkspace(path);
                       }}
                     >
@@ -97,10 +128,10 @@ export const WorkspaceBar = memo(function WorkspaceBar({
                   ))}
                 </>
               ) : (
-                <span className="menu-empty">No recent workspaces yet.</span>
+                <span className="menu-empty">No recent folders</span>
               )}
               <div className="menu-separator" />
-              <button type="button" role="menuitem" className="menu-item" onClick={() => { setMenuOpen(false); onOpenSettings(); }}>
+              <button type="button" role="menuitem" className="menu-item" onClick={() => { closeMenu(); onOpenSettings(); }}>
                 <Settings2 size={14} />
                 <span>Preferences</span>
                 <kbd>Ctrl+,</kbd>
@@ -131,17 +162,6 @@ export const WorkspaceBar = memo(function WorkspaceBar({
           <Save size={14} />
           <span className="bar-action-label">Save</span>
           {activeDirty ? <span className="unsaved-dot" aria-label="Unsaved changes" /> : null}
-        </button>
-        <button
-          type="button"
-          className={`bar-action ${mode === "ready" ? "bar-action-ready" : ""}`}
-          title={mode === "ready" ? "Manage Roblox session" : "Attach to a running Roblox client"}
-          onClick={onOpenRuntime}
-        >
-          <Cpu size={14} />
-          <span className="bar-action-label">
-            {mode === "ready" ? "Roblox session" : mode === "attaching" ? "Attaching…" : "Attach Roblox"}
-          </span>
         </button>
       </div>
 

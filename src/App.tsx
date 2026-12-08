@@ -909,12 +909,19 @@ export default function App() {
       return;
     }
 
+    if (settings.saveBeforeRun && tab.dirty && tab.path) {
+      const saved = await saveTab(tab, false);
+      if (!saved || runningRef.current) return;
+    }
+
     if (settings.clearOnRun) {
       setOutput([]);
       setTrimmedCount(0);
     }
     setActiveOutputView("console");
-    setOutputOpen(true);
+    if (settings.openOutputOnRun) {
+      setOutputOpen(true);
+    }
     setRunning(true);
     setRunStatus({ label: `Running ${tab.name}…`, tone: "running" });
     activeRunRef.current = null;
@@ -951,6 +958,9 @@ export default function App() {
     desktop,
     attachStatus,
     settings.clearOnRun,
+    settings.openOutputOnRun,
+    settings.saveBeforeRun,
+    saveTab,
     addOutputLine,
     receiveRuntimeEvent,
     notify,
@@ -1223,13 +1233,12 @@ export default function App() {
       {
         id: "cmd:attach",
         label: mode === "ready" ? "Manage Roblox session" : "Attach to Roblox client",
-        description: copy.limits,
         action: openAttachDialog,
       },
       {
         id: "cmd:run",
         label: running ? "Stop active run" : copy.runLabel,
-        description: running ? "Send cooperative stop to the external bridge" : runDisabledReason,
+        description: running ? "Stop active run" : canRun ? undefined : runDisabledReason,
         shortcut: running ? "Shift+F5" : "Ctrl+Enter",
         action: () => (running ? void stopRun() : void runActive()),
       },
@@ -1305,7 +1314,7 @@ export default function App() {
     files,
     workspace,
     mode,
-    copy.limits,
+    canRun,
     copy.runLabel,
     running,
     runDisabledReason,
@@ -1349,12 +1358,10 @@ export default function App() {
         recentWorkspaces={recentWorkspaces}
         activeName={activeTab?.name ?? null}
         activeDirty={Boolean(activeTab?.dirty)}
-        mode={mode}
         onOpenWorkspace={() => void openWorkspace()}
         onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
         onOpenFile={() => void openFile()}
         onSave={() => void saveActive()}
-        onOpenRuntime={openAttachDialog}
         onQuickOpen={openQuickOpen}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -1385,7 +1392,6 @@ export default function App() {
                   error={filesError}
                   activePath={activeTab?.path ?? null}
                   recentWorkspaces={recentWorkspaces}
-                  mode={mode}
                   onOpenWorkspace={() => void openWorkspace()}
                   onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
                   onOpenFile={(path) => void openFile(path)}
@@ -1444,15 +1450,12 @@ export default function App() {
                 <OutputPanel
                   output={output}
                   trimmedCount={trimmedCount}
-                  running={running}
-                  mode={mode}
                   settings={settings}
                   activeView={activeOutputView}
                   onViewChange={setActiveOutputView}
                   onClose={() => setOutputOpen(false)}
                   onClear={clearConsole}
                   onRevealProblem={revealProblem}
-                  onOpenRuntime={openAttachDialog}
                   onNotify={notify}
                 />
               </>
@@ -1484,7 +1487,6 @@ export default function App() {
         cursor={cursor}
         settings={settings}
         outputOpen={outputOpen}
-        privacy={copy.privacy}
         onFontSize={(fontSize) => updateSettings({ fontSize })}
         onToggleOutput={() => setOutputOpen((value) => !value)}
       />

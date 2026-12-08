@@ -1,6 +1,5 @@
 import { AlertCircle, CheckCircle2, Cpu, Loader2, RefreshCw, ShieldAlert, Unplug } from "lucide-react";
 import { Modal } from "./Modal";
-import { attachRiskNote } from "../lib/runtimeCopy";
 import { prettyPath } from "../lib/format";
 import type { AttachStatus, RobloxProcess } from "../types";
 
@@ -103,10 +102,7 @@ export function AttachDialog({
           <div className="attach-connected-copy">
             <strong>Attached to Roblox</strong>
             <span>
-              PID {status?.pid} · Client {status?.clientVersion || "unknown"}
-            </span>
-            <span className="attach-detail">
-              External bridge (no DLL/PE) · 30 s timeout · cooperative stop
+              PID {status?.pid} · {status?.clientVersion || "unknown"}
             </span>
           </div>
         </div>
@@ -115,16 +111,15 @@ export function AttachDialog({
           <ShieldAlert size={15} aria-hidden="true" />
           <div>
             <strong>Attach failed</strong>
-            <span>{status?.detail || attachError || "The external bridge did not complete the attach."}</span>
-            <span className="banner-hint">Join a game, verify the client version matches the profile, then retry.</span>
+            <span>{status?.detail || attachError || "Attach did not complete."}</span>
           </div>
         </div>
       ) : inProgress ? (
         <div className="status-banner status-info" role="status">
           <Loader2 size={15} className="spin" aria-hidden="true" />
           <div>
-            <strong>Connecting to the selected client</strong>
-            <span>{status?.detail || "Resolving Roblox's ScriptContext and Luau state through the external bridge…"}</span>
+            <strong>Attaching…</strong>
+            <span>{status?.detail || "Connecting to selected client…"}</span>
           </div>
         </div>
       ) : null}
@@ -141,8 +136,7 @@ export function AttachDialog({
 
       <div className="dialog-section-heading">
         <div>
-          <h3>Choose a client</h3>
-          <span>RobloxPlayerBeta.exe processes currently running on this machine.</span>
+          <h3>Roblox clients</h3>
         </div>
         <button type="button" className="btn btn-quiet btn-sm" onClick={onRefresh} disabled={loading || inProgress}>
           <RefreshCw size={13} className={loading ? "spin" : undefined} aria-hidden="true" />
@@ -154,7 +148,7 @@ export function AttachDialog({
         {loading ? (
           <div className="process-loading" role="status">
             <Loader2 size={15} className="spin" aria-hidden="true" />
-            Looking for Roblox clients…
+            Scanning processes…
           </div>
         ) : processes.length ? (
           processes.map((process) => (
@@ -187,29 +181,14 @@ export function AttachDialog({
           <div className="process-empty">
             <Cpu size={18} aria-hidden="true" />
             <strong>No Roblox client found</strong>
-            <span>Start RobloxPlayerBeta.exe, join a game, then refresh this list.</span>
+            <span>Start Roblox, join a game, and refresh.</span>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onRefresh}>
               <RefreshCw size={13} aria-hidden="true" />
-              Refresh list
+              Refresh
             </button>
           </div>
         )}
       </div>
-
-      <div className="attach-risk">
-        <ShieldAlert size={14} aria-hidden="true" />
-        <p>{attachRiskNote}</p>
-      </div>
-
-      <details className="settings-accordion attach-how">
-        <summary>How the external bridge works</summary>
-        <ul>
-          <li>Exeki launches <code>exeki-external-host.exe</code>, which attaches to <code>RobloxPlayerBeta.exe</code> from outside the process with no DLL/PE injection.</li>
-          <li>Luau source is compiled in the host using the bundled profile and loaded via Roblox's own <code>luau_load</code> / <code>lua_resume</code> VM calls.</li>
-          <li>Print, warning, and error events are observed externally through the wrapped <code>__EXEKI_STATE</code> table. Runs time out after 30 seconds.</li>
-          <li>Stop is cooperative at print/warn checkpoints. Tight silent loops may continue running inside Roblox; Detach terminates the bridge process.</li>
-        </ul>
-      </details>
     </Modal>
   );
 }

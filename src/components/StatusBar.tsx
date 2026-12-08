@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Minus, PanelBottom, Plus, ShieldCheck } from "lucide-react";
+import { Minus, PanelBottom, Plus } from "lucide-react";
 import type { CursorInfo, Settings } from "../types";
 
 export type RunTone = "idle" | "running" | "success" | "warning" | "error";
@@ -14,7 +14,6 @@ type StatusBarProps = {
   cursor: CursorInfo;
   settings: Settings;
   outputOpen: boolean;
-  privacy: string;
   onFontSize: (size: number) => void;
   onToggleOutput: () => void;
 };
@@ -29,7 +28,6 @@ export const StatusBar = memo(function StatusBar({
   cursor,
   settings,
   outputOpen,
-  privacy,
   onFontSize,
   onToggleOutput,
 }: StatusBarProps) {
@@ -60,10 +58,6 @@ export const StatusBar = memo(function StatusBar({
       </div>
 
       <div className="status-right">
-        <span className="status-privacy" title={privacy}>
-          <ShieldCheck size={12} aria-hidden="true" />
-          <span className="privacy-label">No cloud sync</span>
-        </span>
         {activeName ? (
           <span className="status-cursor">
             {cursor.selection > 0 ? `${cursor.selection} selected · ` : ""}

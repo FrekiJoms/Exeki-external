@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Modal } from "./Modal";
 import type { ConfirmState } from "../types";
 
@@ -7,11 +8,15 @@ type ConfirmDialogProps = {
 };
 
 export function ConfirmDialog({ state, onClose }: ConfirmDialogProps) {
+  const lastStateRef = useRef<ConfirmState | null>(null);
+  if (state) lastStateRef.current = state;
+  const active = state ?? lastStateRef.current;
+
   return (
     <Modal
       open={Boolean(state)}
       onClose={onClose}
-      title={state?.title ?? "Confirm"}
+      title={active?.title ?? "Confirm"}
       eyebrow="Unsaved changes"
       width={440}
       className="confirm-modal"
@@ -21,32 +26,34 @@ export function ConfirmDialog({ state, onClose }: ConfirmDialogProps) {
             Cancel
           </button>
           <span className="modal-foot-spacer" />
-          {state?.altLabel && state.altAction ? (
+          {active?.altLabel && active.altAction ? (
             <button
               type="button"
               className="btn btn-secondary"
               onClick={() => {
+                if (!state) return;
                 state.altAction?.();
                 onClose();
               }}
             >
-              {state.altLabel}
+              {active.altLabel}
             </button>
           ) : null}
           <button
             type="button"
-            className={`btn ${state?.danger ? "btn-danger" : "btn-primary"}`}
+            className={`btn ${active?.danger ? "btn-danger" : "btn-primary"}`}
             onClick={() => {
-              state?.action();
+              if (!state) return;
+              state.action();
               onClose();
             }}
           >
-            {state?.confirmLabel ?? "Confirm"}
+            {active?.confirmLabel ?? "Confirm"}
           </button>
         </>
       }
     >
-      <p className="confirm-message">{state?.message}</p>
+      <p className="confirm-message">{active?.message}</p>
     </Modal>
   );
 }

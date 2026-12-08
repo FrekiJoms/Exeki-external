@@ -1,5 +1,6 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
+import { readMotionMs } from "../lib/format";
 
 type ModalProps = {
   open: boolean;
@@ -18,12 +19,49 @@ type ModalProps = {
  */
 export function Modal({ open, onClose, title, eyebrow, width, className, footer, children }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const [closing, setClosing] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
+
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+
+    if (open) {
+      setClosing(false);
+      if (!dialog.open) dialog.showModal();
+      return;
+    }
+
+    if (!dialog.open) {
+      setClosing(false);
+      return;
+    }
+
+    const delay = readMotionMs("--modal-close-dur", 150);
+    if (delay <= 0) {
+      setClosing(false);
+      dialog.close();
+      return;
+    }
+
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setClosing(false);
+      if (dialog.open) dialog.close();
+    }, delay);
+
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
   }, [open]);
 
   useEffect(() => {
@@ -49,7 +87,7 @@ export function Modal({ open, onClose, title, eyebrow, width, className, footer,
   return (
     <dialog
       ref={dialogRef}
-      className={`modal ${className ?? ""}`}
+      className={`modal ${closing ? "is-closing" : ""} ${className ?? ""}`}
       style={width ? { width: `min(${width}px, calc(100vw - 40px))` } : undefined}
       aria-labelledby={`modal-title-${title.replace(/\W+/g, "-").toLowerCase()}`}
       onClose={() => {
