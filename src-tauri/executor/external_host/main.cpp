@@ -1073,19 +1073,25 @@ public:
             "FindFirstChildOfClass", "GetDescendants", "GetAttribute", "Clone",
         };
         std::string picked;
+        std::string scan_debug;
+        auto hexstr = [](uint64_t v) { char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)v); return std::string(b); };
+        uint64_t name_registry = 0;
+        read_at(g_base + callgate::kNameRegistryRva, name_registry);
+        scan_debug += " NameRegistry=0x" + hexstr(name_registry);
         for (const char* method : candidates) {
             uint64_t name = callgate::reflect_name(g_base, method);
             uint64_t desc = name ? callgate::find_bound_desc(g_base, g_module_size, name) : 0;
-            if (!desc) continue;
-            uint64_t s = desc + callgate::kRaycastBoundFn;
             uint64_t fn0 = 0;
-            if (!read_at(s, fn0) || !fn0) continue;
+            if (desc) read_at(desc + callgate::kRaycastBoundFn, fn0);
+            scan_debug += std::string(" ") + method + "(N=0x" + hexstr(name) + ",D=0x" + hexstr(desc) + ",F=0x" + hexstr(fn0) + ")";
+            if (!desc || !fn0) continue;
+            uint64_t s = desc + callgate::kRaycastBoundFn;
             slot = s;
             orig = fn0;
             picked = method;
             break;
         }
-        if (!slot || !orig) { error = "could not find hot BoundFuncDesc slot"; return false; }
+        if (!slot || !orig) { error = "could not find hot BoundFuncDesc slot;" + scan_debug; return false; }
 
         std::string alloc_error;
         const uint64_t state = exeki::remote_alloc(g_process, 0x1000, PAGE_READWRITE, alloc_error);
