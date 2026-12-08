@@ -996,6 +996,49 @@ uint64_t find_bound_desc(uint64_t base, uint64_t size, uint64_t name) {
     return 0;
 }
 
+uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out = nullptr) {
+    uint64_t end = base + size;
+    uint64_t addr = base;
+    std::vector<uint8_t> buf;
+    while (addr < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQueryEx(g_process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) break;
+        uint64_t rb = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        uint64_t rs = static_cast<uint64_t>(mbi.RegionSize);
+        uint64_t next = rb + rs;
+        uint64_t re_ = next < end ? next : end;
+        if (re_ <= addr) break;
+        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+        if (usable) {
+            uint64_t s = rb > base ? rb : base;
+            uint64_t e = re_;
+            size_t len = static_cast<size_t>(e - s);
+            if (len >= 16) {
+                buf.resize(len);
+                if (read_mem(s, buf.data(), len)) {
+                    for (size_t i = 0; i + 8 <= len; i += 8) {
+                        uint64_t vt = 0;
+                        std::memcpy(&vt, buf.data() + i, 8);
+                        if (vt < base || vt >= base + size) continue;
+                        uint64_t desc = s + i;
+                        uint64_t name_ptr = 0, fn = 0;
+                        if (!read_at(desc + 0x08, name_ptr)) continue;
+                        if (!read_at(desc + kRaycastBoundFn, fn)) continue;
+                        if (!fn || !is_exec_protect(query_protect(fn))) continue;
+                        if (name_out) {
+                            char nb[64] = {};
+                            if (name_ptr && read_mem(name_ptr, nb, sizeof(nb) - 1)) *name_out = nb;
+                        }
+                        return desc;
+                    }
+                }
+            }
+        }
+        addr = re_;
+    }
+    return 0;
+}
+
 bool mark_cfg(uint64_t t) {
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     if (!kb) kb = GetModuleHandleA("kernel32.dll");
@@ -1091,7 +1134,21 @@ public:
             picked = method;
             break;
         }
-        if (!slot || !orig) { error = "could not find hot BoundFuncDesc slot;" + scan_debug; return false; }
+        if (!slot || !orig) {
+            std::string any_name;
+            uint64_t any_desc = callgate::find_any_bound_desc(g_base, g_module_size, &any_name);
+            uint64_t any_fn = 0;
+            if (any_desc) read_at(any_desc + callgate::kRaycastBoundFn, any_fn);
+            scan_debug += " Any(D=0x" + hexstr(any_desc) + ",F=0x" + hexstr(any_fn) + ",Name='" + any_name + "')";
+            if (any_desc && any_fn) {
+                slot = any_desc + callgate::kRaycastBoundFn;
+                orig = any_fn;
+                picked = any_name.empty() ? "any" : any_name;
+            } else {
+                error = "could not find hot BoundFuncDesc slot;" + scan_debug;
+                return false;
+            }
+        }
 
         std::string alloc_error;
         const uint64_t state = exeki::remote_alloc(g_process, 0x1000, PAGE_READWRITE, alloc_error);
