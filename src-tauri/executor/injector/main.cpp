@@ -51,7 +51,7 @@ void print_usage() {
         "  --jobs-begin <hex>       TaskScheduler jobs vector begin offset\n"
         "  --jobs-end <hex>         TaskScheduler jobs vector end offset\n"
         "  --suspend-all            Suspend other client threads during mapping\n"
-        "  --no-erase               Keep the mapped PE headers\n"
+        "  --no-erase               Keep the mapped PE headers\n",
         stderr);
 }
 

@@ -488,7 +488,7 @@ bool looks_like_lua_state(lua_State* L) {
     if (!read_value(base + 0x78, gt)) return false;
     if (!read_value(base + 0x10, userdata)) return false;
     if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
-    if (static_cast<int>(*reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
+    if (static_cast<int>(reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
     {
         const uint8_t st = reinterpret_cast<const uint8_t*>(L)[3];
         if (st != LUA_OK && st != LUA_YIELD) return false;

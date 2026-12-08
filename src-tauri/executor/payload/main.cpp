@@ -54,6 +54,8 @@ struct ServiceContext {
     HANDLE timer = nullptr;
 };
 
+void service_loop(ServiceContext context);
+
 // Runs on a threadpool worker (ntdll TppWorkerThread start address), which
 // Hyperion treats as trusted. A raw std::thread start in unwhitelisted
 // mapped memory is terminated by the LdrInitializeThunk instrumentation
