@@ -154,10 +154,8 @@ target_link_options(exeki-payload PRIVATE
 set_source_files_properties(payload/bootstrap.cpp PROPERTIES
   COMPILE_OPTIONS "/GS-;/EHs-c-"
 )
-# SEH-only TU: no C++ EH in scope, so __try is legal here.
-set_source_files_properties(payload/seh_getter.cpp PROPERTIES
-  COMPILE_OPTIONS "/TC;/EHs-c-"
-)
+# Vectored-exception guarded call TU: no SEH syntax, builds with the
+# target /EHsc flags like the rest of the payload. No special options.
 
 # ---------------------------------------------------------------------------
 # Injector core, CLI, and integration test
