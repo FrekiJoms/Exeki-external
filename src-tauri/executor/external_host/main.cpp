@@ -999,9 +999,13 @@ private:
             return ExecOutcome::Failed;
         }
 
-        // Try a suspended-thread hijack first.
+        // Diagnostic mode: prefer a dedicated remote thread over hijacking arbitrary busy Roblox threads.
+        constexpr bool kPreferCreateRemoteThread = true;
+
+        // Try a suspended-thread hijack first when enabled.
         size_t attempts = 0;
         for (const DWORD thread_id : g_thread_candidates) {
+            if (kPreferCreateRemoteThread) break;
             if (attempts >= 8) break;
             ++attempts;
             if (g_shutdown.load()) break;
