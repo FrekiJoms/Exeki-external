@@ -808,6 +808,215 @@ enum class ExecOutcome {
     Failed,
 };
 
+// ---------------------------------------------------------------------------
+// CallGate test backend (external, no DLL injection): patch BoundFuncDesc slot
+// to run harmless calls on existing Roblox threads instead of remote threads.
+// ---------------------------------------------------------------------------
+namespace callgate {
+
+constexpr uint64_t kRaycastBoundFn = 0x80;
+constexpr uint64_t kNameRegistryRva = 0x83700D8;
+constexpr uint64_t kNameTable = 0x50;
+constexpr uint64_t kTableStart = 0x00;
+constexpr uint64_t kTableEnd = 0x08;
+constexpr uint64_t kTableEmpty = 0x20;
+constexpr uint64_t kTableStride = 0x10;
+constexpr uint64_t kEntryValue = 0x08;
+
+constexpr uint32_t kStPending = 0x00;
+constexpr uint32_t kStDone = 0x04;
+constexpr uint32_t kStFn = 0x08;
+constexpr uint32_t kStA0 = 0x10;
+constexpr uint32_t kStA1 = 0x18;
+constexpr uint32_t kStA2 = 0x20;
+constexpr uint32_t kStA3 = 0x28;
+constexpr uint32_t kStRet = 0x30;
+constexpr uint32_t kStCalls = 0x38;
+constexpr uint32_t kStTid = 0x40;
+constexpr size_t kStubBytes = 0x120;
+
+void emit(std::vector<uint8_t>& c, std::initializer_list<uint8_t> b) { c.insert(c.end(), b); }
+
+void emit_u32(std::vector<uint8_t>& c, uint32_t v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    c.insert(c.end(), b, b + 4);
+}
+
+void emit_u64(std::vector<uint8_t>& c, uint64_t v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    c.insert(c.end(), b, b + 8);
+}
+
+std::vector<uint8_t> build_stub(uint64_t state, uint64_t orig) {
+    std::vector<uint8_t> c;
+    emit(c, {0x49, 0xBA}); emit_u64(c, state);                 // mov r10, state
+    emit(c, {0xF0, 0x49, 0xFF, 0x42, 0x38});                  // lock inc qword [r10+calls]
+    emit(c, {0x41, 0x83, 0x3A, 0x00});                        // cmp dword [r10],0
+    emit(c, {0x0F, 0x85}); size_t fix_slow = c.size(); emit_u32(c, 0);
+    size_t pass = c.size();
+    emit(c, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}); emit_u64(c, orig); // jmp orig
+    size_t slow = c.size();
+
+    emit(c, {0x49, 0x8B, 0x42, 0x40});                        // mov rax,[r10+tid]
+    emit(c, {0x48, 0x85, 0xC0});                              // test rax,rax
+    emit(c, {0x74, 0x00}); size_t fix_take = c.size() - 1;
+    emit(c, {0x65, 0x4C, 0x8B, 0x1C, 0x25}); emit_u32(c, 0x48); // mov r11,gs:[0x48]
+    emit(c, {0x4C, 0x39, 0xD8});                              // cmp rax,r11
+    emit(c, {0x0F, 0x85}); size_t fix_pass1 = c.size(); emit_u32(c, 0);
+    size_t take = c.size();
+    emit(c, {0xB8, 0x01, 0x00, 0x00, 0x00});                  // mov eax,1
+    emit(c, {0x45, 0x31, 0xDB});                              // xor r11d,r11d
+    emit(c, {0xF0, 0x45, 0x0F, 0xB1, 0x1A});                  // lock cmpxchg [r10],r11d
+    emit(c, {0x0F, 0x85}); size_t fix_pass2 = c.size(); emit_u32(c, 0);
+
+    emit(c, {0x48, 0x81, 0xEC}); emit_u32(c, 0x88);            // sub rsp,0x88
+    emit(c, {0x4C, 0x89, 0x94, 0x24}); emit_u32(c, 0x80);      // save r10
+    emit(c, {0x48, 0x89, 0x4C, 0x24, 0x20});
+    emit(c, {0x48, 0x89, 0x54, 0x24, 0x28});
+    emit(c, {0x4C, 0x89, 0x44, 0x24, 0x30});
+    emit(c, {0x4C, 0x89, 0x4C, 0x24, 0x38});
+    emit(c, {0x0F, 0x11, 0x44, 0x24, 0x40});
+    emit(c, {0x0F, 0x11, 0x4C, 0x24, 0x50});
+    emit(c, {0x0F, 0x11, 0x54, 0x24, 0x60});
+    emit(c, {0x0F, 0x11, 0x5C, 0x24, 0x70});
+    emit(c, {0x49, 0x8B, 0x42, 0x08});                        // fn
+    emit(c, {0x49, 0x8B, 0x4A, 0x10});                        // a0
+    emit(c, {0x49, 0x8B, 0x52, 0x18});                        // a1
+    emit(c, {0x4D, 0x8B, 0x42, 0x20});                        // a2
+    emit(c, {0x4D, 0x8B, 0x4A, 0x28});                        // a3
+    emit(c, {0xFF, 0xD0});                                    // call rax
+    emit(c, {0x4C, 0x8B, 0x94, 0x24}); emit_u32(c, 0x80);
+    emit(c, {0x49, 0x89, 0x42, 0x30});                        // ret
+    emit(c, {0x41, 0xC7, 0x42, 0x04}); emit_u32(c, 1);         // done=1
+    emit(c, {0x0F, 0x10, 0x44, 0x24, 0x40});
+    emit(c, {0x0F, 0x10, 0x4C, 0x24, 0x50});
+    emit(c, {0x0F, 0x10, 0x54, 0x24, 0x60});
+    emit(c, {0x0F, 0x10, 0x5C, 0x24, 0x70});
+    emit(c, {0x48, 0x8B, 0x4C, 0x24, 0x20});
+    emit(c, {0x48, 0x8B, 0x54, 0x24, 0x28});
+    emit(c, {0x4C, 0x8B, 0x44, 0x24, 0x30});
+    emit(c, {0x4C, 0x8B, 0x4C, 0x24, 0x38});
+    emit(c, {0x48, 0x81, 0xC4}); emit_u32(c, 0x88);            // restore rsp
+    emit(c, {0xE9}); size_t fix_pass3 = c.size(); emit_u32(c, 0); // jmp pass
+
+    auto rel = [&](size_t at, size_t target) {
+        int32_t v = static_cast<int32_t>(static_cast<intptr_t>(target) - static_cast<intptr_t>(at + 4));
+        std::memcpy(c.data() + at, &v, 4);
+    };
+    rel(fix_slow, slow);
+    rel(fix_pass1, pass);
+    rel(fix_pass2, pass);
+    rel(fix_pass3, pass);
+    c[fix_take] = static_cast<uint8_t>(take - (fix_take + 1));
+    return c;
+}
+
+bool key_equals(uint64_t key, const char* text, size_t len) {
+    if (len + 1 > 128) return false;
+    char buf[128];
+    if (!read_mem(key, buf, len + 1)) return false;
+    return buf[len] == '\0' && std::memcmp(buf, text, len) == 0;
+}
+
+bool read_table(uint64_t at, uint64_t& start, uint64_t& end, uint64_t& empty) {
+    if (!read_at(at + kTableStart, start)) return false;
+    if (!read_at(at + kTableEnd, end)) return false;
+    if (!read_at(at + kTableEmpty, empty)) return false;
+    return start && end > start && (end - start) <= 0x400000;
+}
+
+uint64_t reflect_name(uint64_t base, const char* text) {
+    if (!text || !text[0]) return 0;
+    uint64_t reg = 0;
+    if (!read_at(base + kNameRegistryRva, reg) || !reg) return 0;
+    uint64_t start = 0, end = 0, empty = 0;
+    if (!read_table(reg + kNameTable, start, end, empty)) return 0;
+    size_t len = std::strlen(text);
+    for (uint64_t e = start; e + kTableStride <= end; e += kTableStride) {
+        uint64_t key = 0;
+        if (!read_at(e, key) || !key || key == empty) continue;
+        if (!key_equals(key, text, len)) continue;
+        uint64_t value = 0;
+        read_at(e + kEntryValue, value);
+        return value;
+    }
+    return 0;
+}
+
+bool is_exec_protect(DWORD p) {
+    DWORD b = p & 0xFF;
+    return b == PAGE_EXECUTE || b == PAGE_EXECUTE_READ || b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
+}
+
+DWORD query_protect(uint64_t a) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQueryEx(g_process, reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    return mbi.Protect;
+}
+
+uint64_t find_bound_desc(uint64_t base, uint64_t size, uint64_t name) {
+    if (!name) return 0;
+    uint64_t end = base + size;
+    uint64_t addr = base;
+    std::vector<uint8_t> buf;
+    while (addr < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQueryEx(g_process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) break;
+        uint64_t rb = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        uint64_t rs = static_cast<uint64_t>(mbi.RegionSize);
+        uint64_t next = rb + rs;
+        uint64_t re_ = next < end ? next : end;
+        if (re_ <= addr) break;
+        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+        if (usable) {
+            uint64_t s = rb > base ? rb : base;
+            uint64_t e = re_;
+            size_t len = static_cast<size_t>(e - s);
+            if (len >= 16) {
+                buf.resize(len);
+                if (read_mem(s, buf.data(), len)) {
+                    for (size_t i = 8; i + 8 <= len; i += 8) {
+                        uint64_t v = 0;
+                        std::memcpy(&v, buf.data() + i, 8);
+                        if (v != name) continue;
+                        uint64_t at = s + i;
+                        uint64_t desc = at - 8;
+                        uint64_t vt = 0, fn = 0;
+                        if (!read_at(desc, vt)) continue;
+                        if (vt < base || vt >= base + size) continue;
+                        if (!read_at(desc + kRaycastBoundFn, fn)) continue;
+                        if (fn && is_exec_protect(query_protect(fn))) return desc;
+                    }
+                }
+            }
+        }
+        addr = re_;
+    }
+    return 0;
+}
+
+bool mark_cfg(uint64_t t) {
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    if (!kb) kb = GetModuleHandleA("kernel32.dll");
+    if (!kb) return false;
+    FARPROC proc = GetProcAddress(kb, "SetProcessValidCallTargets");
+    if (!proc) return false;
+    struct CGCInfo { ULONG_PTR Offset; ULONG Flags; } info{};
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    uint64_t page_sz = si.dwPageSize ? si.dwPageSize : 0x1000;
+    info.Offset = t & (page_sz - 1);
+    info.Flags = CFG_CALL_TARGET_VALID;
+    using Fn = BOOL(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, void*);
+    uint64_t page = t & ~(page_sz - 1);
+    return reinterpret_cast<Fn>(proc)(g_thread_process, reinterpret_cast<PVOID>(page), static_cast<SIZE_T>(page_sz), 1, &info) != FALSE;
+}
+
+bool write_slot(uint64_t addr, uint64_t value) { return write_mem(addr, &value, sizeof(value)); }
+
+} // namespace callgate
+
 class RemoteCaller {
 public:
     bool initialize(std::string& error) {
@@ -842,6 +1051,124 @@ public:
         g_thread_candidates = select_thread_candidates(g_pid);
         if (g_thread_candidates.empty()) {
             error = "No Roblox thread was available for an external call.";
+            return false;
+        }
+        return true;
+    }
+
+    bool test_remote_thread_callgate(std::string& error) {
+        error.clear();
+        std::lock_guard<std::mutex> lock(call_mutex_);
+
+        uint64_t fn = 0;
+        std::string resolve_error;
+        fn = exeki::remote_proc_address(g_process, g_modules, "kernel32.dll", "GetCurrentProcessId", resolve_error);
+        if (!fn) fn = exeki::remote_proc_address(g_process, g_modules, "kernelbase.dll", "GetCurrentProcessId", resolve_error);
+        if (!fn) { error = "could not resolve GetCurrentProcessId: " + resolve_error; return false; }
+
+        uint64_t slot = 0;
+        uint64_t orig = 0;
+        static const char* candidates[] = {
+            "IsA", "FindFirstChild", "GetChildren", "WaitForChild",
+            "FindFirstChildOfClass", "GetDescendants", "GetAttribute", "Clone",
+        };
+        std::string picked;
+        for (const char* method : candidates) {
+            uint64_t name = callgate::reflect_name(g_base, method);
+            uint64_t desc = name ? callgate::find_bound_desc(g_base, g_module_size, name) : 0;
+            if (!desc) continue;
+            uint64_t s = desc + callgate::kRaycastBoundFn;
+            uint64_t fn0 = 0;
+            if (!read_at(s, fn0) || !fn0) continue;
+            slot = s;
+            orig = fn0;
+            picked = method;
+            break;
+        }
+        if (!slot || !orig) { error = "could not find hot BoundFuncDesc slot"; return false; }
+
+        std::string alloc_error;
+        const uint64_t state = exeki::remote_alloc(g_process, 0x1000, PAGE_READWRITE, alloc_error);
+        if (!state) { error = "state alloc failed: " + alloc_error; return false; }
+        const uint64_t stub = exeki::remote_alloc(g_process, callgate::kStubBytes, PAGE_EXECUTE_READWRITE, alloc_error);
+        if (!stub) { error = "stub alloc failed: " + alloc_error; exeki::remote_free(g_process, state, alloc_error); return false; }
+
+        bool patched = false;
+        auto cleanup = [&]() {
+            if (patched && slot && orig) callgate::write_slot(slot, orig);
+            std::string free_error;
+            exeki::remote_free(g_process, stub, free_error);
+            exeki::remote_free(g_process, state, free_error);
+        };
+
+        std::vector<uint8_t> zero(0x1000, 0);
+        if (!write_mem(state, zero.data(), zero.size())) { error = "state write failed"; cleanup(); return false; }
+        const auto code = callgate::build_stub(state, orig);
+        if (code.size() > callgate::kStubBytes || !write_mem(stub, code.data(), code.size())) {
+            error = "stub write failed";
+            cleanup();
+            return false;
+        }
+        callgate::mark_cfg(stub);
+
+        if (!callgate::write_slot(slot, stub)) {
+            // Try temporarily unprotecting the .data slot.
+            DWORD old = 0;
+            uint64_t page = slot & ~static_cast<uint64_t>(0xFFF);
+            if (VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(page), 0x1000, PAGE_READWRITE, &old)) {
+                patched = callgate::write_slot(slot, stub);
+                VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(page), 0x1000, old, &old);
+            }
+            if (!patched) { error = "slot patch failed"; cleanup(); return false; }
+        } else {
+            patched = true;
+        }
+
+        uint64_t calls_before = 0;
+        read_at(state + callgate::kStCalls, calls_before);
+        const uint32_t one32 = 1;
+        const uint32_t zero32 = 0;
+        const uint64_t zero64 = 0;
+        write_mem(state + callgate::kStDone, &zero32, sizeof(zero32));
+        write_mem(state + callgate::kStRet, &zero64, sizeof(zero64));
+        write_mem(state + callgate::kStFn, &fn, sizeof(fn));
+        write_mem(state + callgate::kStA0, &zero64, sizeof(zero64));
+        write_mem(state + callgate::kStA1, &zero64, sizeof(zero64));
+        write_mem(state + callgate::kStA2, &zero64, sizeof(zero64));
+        write_mem(state + callgate::kStA3, &zero64, sizeof(zero64));
+        write_mem(state + callgate::kStPending, &zero32, sizeof(zero32)); // clear then write pending last
+        write_mem(state + callgate::kStPending, &one32, sizeof(one32));
+
+        bool completed = false;
+        uint64_t result = 0;
+        const ULONGLONG deadline = GetTickCount64() + kCallTimeoutMs;
+        while (GetTickCount64() < deadline) {
+            uint32_t done = 0;
+            if (read_mem(state + callgate::kStDone, &done, sizeof(done)) && done == 1) {
+                read_at(state + callgate::kStRet, result);
+                completed = true;
+                break;
+            }
+            if (g_shutdown.load()) break;
+            Sleep(1);
+        }
+
+        uint64_t calls_after = 0;
+        read_at(state + callgate::kStCalls, calls_after);
+        write_mem(state + callgate::kStPending, &zero32, sizeof(zero32));
+        cleanup();
+
+        if (!completed) {
+            error = "CallGate timeout; method=" + picked +
+                    " calls_before=" + std::to_string(calls_before) +
+                    " calls_after=" + std::to_string(calls_after) +
+                    " slot=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)slot); return std::string(b);}() +
+                    " orig=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)orig); return std::string(b);}() +
+                    " stub=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)stub); return std::string(b);}();
+            return false;
+        }
+        if ((result & 0xFFFFFFFFull) != static_cast<uint64_t>(g_pid)) {
+            error = "GetCurrentProcessId returned " + std::to_string(result) + ", expected " + std::to_string(g_pid);
             return false;
         }
         return true;
@@ -2098,32 +2425,9 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
 static bool remote_call_self_test(std::string& detail) {
     detail.clear();
 
-    // Isolate remote-thread transport with a stub that only writes done=1; no target call.
-    if (!g_caller.test_remote_thread(detail)) {
-        detail = "remote call failed: transport noop stub failed: " + detail;
-        return false;
-    }
-
-    uint64_t get_current_process_id = 0;
-    std::string resolve_error;
-    get_current_process_id = exeki::remote_proc_address(g_process, g_modules, "kernel32.dll", "GetCurrentProcessId", resolve_error);
-    if (!get_current_process_id) {
-        resolve_error.clear();
-        get_current_process_id = exeki::remote_proc_address(g_process, g_modules, "kernelbase.dll", "GetCurrentProcessId", resolve_error);
-    }
-    if (!get_current_process_id) {
-        detail = "remote call failed: could not resolve GetCurrentProcessId: " + resolve_error;
-        return false;
-    }
-
-    uint64_t result = 0;
-    std::string call_error;
-    if (!g_caller.call(get_current_process_id, {}, result, call_error, kCallTimeoutMs)) {
-        detail = "remote call failed: GetCurrentProcessId did not complete: " + call_error;
-        return false;
-    }
-    if ((result & 0xFFFFFFFFull) != static_cast<uint64_t>(g_pid)) {
-        detail = "remote call failed: GetCurrentProcessId returned " + std::to_string(result) + ", expected " + std::to_string(g_pid);
+    // CallGate test backend: reuse an existing Roblox thread; no remote thread, no DLL injection.
+    if (!g_caller.test_remote_thread_callgate(detail)) {
+        detail = "remote call failed: CallGate transport noop test failed: " + detail;
         return false;
     }
     return true;
