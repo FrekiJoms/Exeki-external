@@ -847,6 +847,34 @@ public:
         return true;
     }
 
+    bool test_remote_thread(std::string& error) {
+        error.clear();
+        std::string alloc_error;
+        const uint64_t temp = exeki::remote_alloc(g_process, 0x100, PAGE_READWRITE, alloc_error);
+        if (!temp) { error = "noop stub alloc failed: " + alloc_error; return false; }
+
+        // mov qword ptr [rcx+0x50],1 ; xor eax,eax ; ret
+        const uint8_t stub[] = {
+            0x48, 0xC7, 0x41, 0x50, 0x01, 0x00, 0x00, 0x00,
+            0x33, 0xC0, 0xC3,
+        };
+        bool ok = write_mem(temp, stub, sizeof(stub));
+        if (ok) {
+            DWORD old_protect = 0;
+            ok = VirtualProtectEx(g_process, reinterpret_cast<LPVOID>(temp), 0x100, PAGE_EXECUTE_READ, &old_protect) != FALSE;
+            if (!ok) error = exeki::last_error("VirtualProtectEx(remote noop stub)");
+        } else {
+            error = "noop stub write failed";
+        }
+        if (!ok) { exeki::remote_free(g_process, temp, alloc_error); return false; }
+
+        CallData input{};
+        uint64_t result = 0;
+        const ExecOutcome outcome = execute(temp, 0x00, 0x00, input, result, error, kCallTimeoutMs);
+        exeki::remote_free(g_process, temp, alloc_error);
+        return outcome == ExecOutcome::Success;
+    }
+
     bool call(uint64_t fn, const std::vector<uint64_t>& args, uint64_t& result, std::string& error,
               DWORD timeout_ms = kCallTimeoutMs) {
         CallData data{};
@@ -2069,6 +2097,13 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
 
 static bool remote_call_self_test(std::string& detail) {
     detail.clear();
+
+    // Isolate remote-thread transport with a stub that only writes done=1; no target call.
+    if (!g_caller.test_remote_thread(detail)) {
+        detail = "remote call failed: transport noop stub failed: " + detail;
+        return false;
+    }
+
     uint64_t get_current_process_id = 0;
     std::string resolve_error;
     get_current_process_id = exeki::remote_proc_address(g_process, g_modules, "kernel32.dll", "GetCurrentProcessId", resolve_error);
