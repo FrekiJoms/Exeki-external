@@ -120,6 +120,7 @@ add_library(exeki-payload SHARED
   payload/bootstrap.cpp
   payload/main.cpp
   payload/luau_host.cpp
+  payload/seh_getter.cpp
   payload/pipe.cpp
   payload/json.cpp
 )
@@ -152,6 +153,10 @@ target_link_options(exeki-payload PRIVATE
 # security cookie or unwind tables.
 set_source_files_properties(payload/bootstrap.cpp PROPERTIES
   COMPILE_OPTIONS "/GS-;/EHs-c-"
+)
+# SEH-only TU: no C++ EH in scope, so __try is legal here.
+set_source_files_properties(payload/seh_getter.cpp PROPERTIES
+  COMPILE_OPTIONS "/EHs-c-"
 )
 
 # ---------------------------------------------------------------------------

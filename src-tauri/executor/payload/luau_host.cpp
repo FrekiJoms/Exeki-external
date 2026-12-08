@@ -568,40 +568,16 @@ uint64_t find_script_context_via_fake_datamodel() {
     return 0;
 }
 
-// SEH-guarded call into the client getter. An unverified RVA can fault;
-// guarding contains it to a failed attach instead of a client crash.
-// MSVC forbids __try in a function that also unwinds C++ objects, so the
-// guarded call lives in a tiny helper with only POD locals and no C++
-// exception handling in scope.
-namespace seh {
-using GetterFn = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
-}  // namespace seh
+// SEH-guarded call into the client getter (see seh_getter.cpp for why the
+// __try body lives in its own TU compiled /EHs-c-).
+extern "C" lua_State* exeki_call_get_lua_state_guarded(uint64_t getter_addr, uint64_t script_context, bool* faulted);
 
 lua_State* call_get_lua_state_guarded(uint64_t script_context) {
     if (!g_config.get_lua_state) return nullptr;
-    struct GetterArgs {
-        uint64_t getter_addr = 0;
-        uint64_t script_context = 0;
-        uint64_t null_identity = 0;
-        uint64_t null_script = 0;
-        lua_State* result = nullptr;
-        bool faulted = false;
-    };
-    GetterArgs args{};
-    args.getter_addr = g_config.get_lua_state;
-    args.script_context = script_context;
-    // __try/__except must not coexist with C++ object unwinding in this
-    // function; GetterArgs is POD and no destructors run here.
-    __try {
-        using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
-        auto getter = reinterpret_cast<Getter>(args.getter_addr);
-        args.result = getter(args.script_context, &args.null_identity, &args.null_script);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        args.faulted = true;
-        args.result = nullptr;
-    }
-    if (args.faulted) return nullptr;
-    return looks_like_lua_state(args.result) ? args.result : nullptr;
+    bool faulted = false;
+    lua_State* state = exeki_call_get_lua_state_guarded(g_config.get_lua_state, script_context, &faulted);
+    if (faulted) return nullptr;
+    return looks_like_lua_state(state) ? state : nullptr;
 }
 uint64_t find_script_context() {
     if (g_config.task_scheduler && g_config.jobs_begin && g_config.jobs_end &&
