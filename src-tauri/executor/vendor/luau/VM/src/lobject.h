@@ -435,7 +435,7 @@ typedef struct Closure
         {
             lua_CFunction f; // 0x18
             CLOSURE_CONT_ENC<lua_Continuation> cont; // 0x20
-            TString* debugname; // 0x28
+            CLOSURE_DEBUGNAME_ENC<const char*> debugname; // 0x28
             TValue upvals[1]; // 0x30
         } c;
         struct
