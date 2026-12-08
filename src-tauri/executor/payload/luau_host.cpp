@@ -400,15 +400,15 @@ bool validate_profile(std::string& error) {
         // client nil sentinel accepted
     } else {
         g_config.nil_object = reinterpret_cast<uint64_t>(g_local_nil_value);
-        *reinterpret_cast<int*>(g_local_nil_value + offsetof(TValue, tt)) = LUA_TNIL;
+        *reinterpret_cast<int*>(g_local_nil_value + 0x0C) = LUA_TNIL;
     }
     if (g_config.dummy_node && readable(g_config.dummy_node, 1) && byte(g_config.dummy_node) == 0) {
         // client dummy node accepted
     } else {
         g_config.dummy_node = reinterpret_cast<uint64_t>(g_local_dummy_node);
-        *reinterpret_cast<int*>(g_local_dummy_node + offsetof(TValue, tt)) = LUA_TNIL;
+        *reinterpret_cast<int*>(g_local_dummy_node + 0x0C) = LUA_TNIL;
         // LuaNode.key.tt is a 4-bit field; set the whole TKey tt word low bits.
-        *reinterpret_cast<uint32_t*>(g_local_dummy_node + offsetof(LuaNode, key) + offsetof(TKey, tt)) =
+        *reinterpret_cast<uint32_t*>(g_local_dummy_node + 0x1C) =
             static_cast<uint32_t>(LUA_TDEADKEY);
     }
 
@@ -478,15 +478,15 @@ bool looks_like_lua_state(lua_State* L) {
     if (!readable(base, 0x88)) return false;
     uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
     uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
-    if (!read_value(base + offsetof(lua_State, global), global)) return false;
-    if (!read_value(base + offsetof(lua_State, stack), stack)) return false;
-    if (!read_value(base + offsetof(lua_State, base), stack_base)) return false;
-    if (!read_value(base + offsetof(lua_State, top), top_value)) return false;
-    if (!read_value(base + offsetof(lua_State, stack_last), stack_last)) return false;
-    if (!read_value(base + offsetof(lua_State, ci), ci)) return false;
-    if (!read_value(base + offsetof(lua_State, base_ci), base_ci)) return false;
-    if (!read_value(base + offsetof(lua_State, gt), gt)) return false;
-    if (!read_value(base + offsetof(lua_State, userdata), userdata)) return false;
+    if (!read_value(base + 0x48, global)) return false;
+    if (!read_value(base + 0x50, stack)) return false;
+    if (!read_value(base + 0x58, stack_base)) return false;
+    if (!read_value(base + 0x60, top_value)) return false;
+    if (!read_value(base + 0x40, stack_last)) return false;
+    if (!read_value(base + 0x38, ci)) return false;
+    if (!read_value(base + 0x70, base_ci)) return false;
+    if (!read_value(base + 0x78, gt)) return false;
+    if (!read_value(base + 0x10, userdata)) return false;
     if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
     if (static_cast<int>(*reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
     {
@@ -494,12 +494,12 @@ bool looks_like_lua_state(lua_State* L) {
         if (st != LUA_OK && st != LUA_YIELD) return false;
     }
     uint64_t mainthread = 0;
-    if (!read_value(global + offsetof(global_State, mainthread), mainthread)) return false;
+    if (!read_value(global + 0x70, mainthread)) return false;
     if (mainthread != base) return false;
     if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
     uint64_t gc_threshold = 0, total_bytes = 0;
-    if (!read_value(global + offsetof(global_State, GCthreshold), gc_threshold)) return false;
-    if (!read_value(global + offsetof(global_State, totalbytes), total_bytes)) return false;
+    if (!read_value(global + 0x00, gc_threshold)) return false;
+    if (!read_value(global + 0x08, total_bytes)) return false;
     if (gc_threshold == 0 || total_bytes == 0) return false;
     return true;
 }
