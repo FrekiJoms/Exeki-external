@@ -1069,7 +1069,8 @@ private:
 
             uint64_t done = 0;
             bool completed = false;
-            const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+            const DWORD hijack_timeout_ms = (timeout_ms < 3000) ? timeout_ms : 3000;
+            const ULONGLONG deadline = GetTickCount64() + hijack_timeout_ms;
             while (GetTickCount64() < deadline) {
                 if (read_mem(data_page_ + offsetof(CallData, done), &done, sizeof(done)) && done) {
                     completed = true;
@@ -1090,18 +1091,21 @@ private:
                 return ExecOutcome::Success;
             }
 
-            // The stub did not finish. Restore the suspended thread and report.
+            // The stub did not finish. Restore the suspended thread and try the next path.
             SuspendThread(thread);
             SetThreadContext(thread, &saved);
             ResumeThread(thread);
             CloseHandle(thread);
+            // Don't return yet: try other hijack candidates, then CreateRemoteThread.
             error = "The Roblox thread did not finish the external call before the timeout.";
-            return ExecOutcome::Failed;
+            continue;
         }
 
-        // Fall back to CreateRemoteThread when a hijack could not be installed.
+        // Fall back to CreateRemoteThread when a hijack could not be installed or timed out.
         if (!g_thread_process) {
-            error = "No Roblox thread could be hijacked and CreateRemoteThread access is unavailable.";
+            if (error.empty()) {
+                error = "No Roblox thread could be hijacked and CreateRemoteThread access is unavailable.";
+            }
             return ExecOutcome::NoThread;
         }
 
