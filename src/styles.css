@@ -3655,7 +3655,7 @@ dialog.modal::backdrop {
   }
 
   .console-line {
-    grid-template-columns: 0 16px minmax(0, 1fr) auto;
+    grid-template-columns: 16px minmax(0, 1fr) auto;
   }
 
   .console-time {
