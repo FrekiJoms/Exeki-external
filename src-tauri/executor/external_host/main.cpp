@@ -1553,6 +1553,8 @@ void finish_job(const std::shared_ptr<RunJob>& job) {
     if (g_active_run == job) g_active_run.reset();
 }
 
+static bool remote_call_self_test(std::string& detail);
+
 static bool remote_rawrunprotected_noop_test(uint64_t L, std::string& detail) {
     detail.clear();
     std::string alloc_error;
