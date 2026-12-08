@@ -1,12 +1,13 @@
 #include <Windows.h>
 
+#include <process.h>
+
 #include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include "exeki_launch.h"
@@ -49,7 +50,35 @@ bool write_event(const std::shared_ptr<exeki::Pipe>& pipe, const std::string& ki
 struct ServiceContext {
     std::shared_ptr<exeki::Pipe> pipe;
     exeki::LaunchArgs args;
+    HANDLE timer_queue = nullptr;
+    HANDLE timer = nullptr;
 };
+
+// Runs on a threadpool worker (ntdll TppWorkerThread start address), which
+// Hyperion treats as trusted. A raw std::thread start in unwhitelisted
+// mapped memory is terminated by the LdrInitializeThunk instrumentation
+// callback, so the pipe service must not use std::thread.
+void CALLBACK timer_service_entry(PVOID parameter, BOOLEAN) {
+    service_loop(*static_cast<ServiceContext*>(parameter));
+}
+
+unsigned __stdcall fallback_service_entry(void* parameter) {
+    service_loop(*static_cast<ServiceContext*>(parameter));
+    return 0;
+}
+
+void destroy_service_context(ServiceContext* context) {
+    if (!context) return;
+    if (context->timer) {
+        DeleteTimerQueueTimer(context->timer_queue, context->timer, INVALID_HANDLE_VALUE);
+        context->timer = nullptr;
+    }
+    if (context->timer_queue) {
+        DeleteTimerQueueEx(context->timer_queue, INVALID_HANDLE_VALUE);
+        context->timer_queue = nullptr;
+    }
+    delete context;
+}
 
 void send_hello(const std::shared_ptr<exeki::Pipe>& pipe, const exeki::LaunchArgs& args) {
     const bool ready = exeki::HostReady();
@@ -159,7 +188,7 @@ void service_loop(ServiceContext context) {
     for (;;) {
         std::string connect_error;
         if (!pipe->connect(connect_error)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            Sleep(250);
             continue;
         }
         send_hello(pipe, args);
@@ -193,13 +222,41 @@ extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* arg
             return static_cast<int>(exeki::PayloadStatus::PipeFailure);
         }
 
-        ServiceContext context;
-        context.pipe = pipe;
-        context.args = *args;
+        // Register .pdata here (after CRT init, before any thread spawn):
+        // calling RtlAddFunctionTable on the hijacked bootstrap thread can
+        // deadlock on the loader lock. ExekiStart runs on that same hijacked
+        // thread but after _DllMainCRTStartup returned, so the loader lock is
+        // no longer held by us.
+        if (args->pdata_rva && args->pdata_size && args->rtl_add_function_table) {
+            using AddFunctionTable = BOOLEAN(NTAPI*)(PRUNTIME_FUNCTION, DWORD, ULONG_PTR);
+            auto add = reinterpret_cast<AddFunctionTable>(args->rtl_add_function_table);
+            add(reinterpret_cast<PRUNTIME_FUNCTION>(args->image_base + args->pdata_rva),
+                args->pdata_size / sizeof(RUNTIME_FUNCTION),
+                static_cast<ULONG_PTR>(args->image_base));
+        }
 
-        std::thread([context = std::move(context)]() mutable {
-            service_loop(std::move(context));
-        }).detach();
+        auto* context = new ServiceContext();
+        context->pipe = pipe;
+        context->args = *args;
+
+        HANDLE queue = CreateTimerQueue();
+        if (queue) {
+            HANDLE timer = nullptr;
+            if (CreateTimerQueueTimer(&timer, queue, timer_service_entry, context, 0, 0, WT_EXECUTELONGFUNCTION)) {
+                context->timer_queue = queue;
+                context->timer = timer;
+                return 0;
+            }
+            DeleteTimerQueueEx(queue, INVALID_HANDLE_VALUE);
+        }
+
+        const uintptr_t fallback = _beginthreadex(nullptr, 0, fallback_service_entry, context, 0, nullptr);
+        if (!fallback) {
+            delete context;
+            return static_cast<int>(exeki::PayloadStatus::ThreadFailure);
+        }
+        CloseHandle(reinterpret_cast<HANDLE>(fallback));
+        // Context is intentionally leaked for process lifetime (detached service).
     } catch (...) {
         return static_cast<int>(exeki::PayloadStatus::ThreadFailure);
     }

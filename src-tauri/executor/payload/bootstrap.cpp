@@ -95,15 +95,12 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     set_status(args, exeki::PayloadStatus::TlsReady);
 
     // ------------------------------------------------------------------
-    // Unwind metadata. The image was linked with /guard:cf- so there is no
-    // CFG bitmap to register, but x64 exceptions need the .pdata table.
+    // Unwind metadata is intentionally NOT registered here. RtlAddFunctionTable
+    // on the hijacked (suspended) thread is a documented deadlock/crash vector
+    // (loader-lock contention); registration is deferred to ExekiStart, which
+    // runs after CRT init on the bootstrap thread return path. See main.cpp.
     // ------------------------------------------------------------------
-    if (args->pdata_rva && args->pdata_size && args->rtl_add_function_table) {
-        using AddFunctionTable = BOOLEAN(NTAPI*)(PRUNTIME_FUNCTION, DWORD, ULONG_PTR);
-        auto add = reinterpret_cast<AddFunctionTable>(args->rtl_add_function_table);
-        add(reinterpret_cast<PRUNTIME_FUNCTION>(base + args->pdata_rva),
-            args->pdata_size / sizeof(RUNTIME_FUNCTION), static_cast<ULONG_PTR>(base));
-    }
+    (void)base;
 
     // ------------------------------------------------------------------
     // CRT initialization. _DllMainCRTStartup runs static initializers and the

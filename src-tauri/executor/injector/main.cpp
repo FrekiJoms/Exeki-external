@@ -27,6 +27,10 @@ struct Profile {
     uint32_t job_script_context = 0x1C0;
     uint32_t jobs_begin = 0xC8;
     uint32_t jobs_end = 0xD0;
+    uint64_t fake_datamodel = 0;
+    uint32_t real_datamodel = 0;
+    uint32_t dm_children_container = 0;
+    uint32_t sc_lua_state = 0;
 };
 
 void print_usage() {
@@ -48,7 +52,6 @@ void print_usage() {
         "  --jobs-end <hex>         TaskScheduler jobs vector end offset\n"
         "  --suspend-all            Suspend other client threads during mapping\n"
         "  --no-erase               Keep the mapped PE headers\n"
-        "  --stealth                Enable stealth thread mode in the payload\n",
         stderr);
 }
 
@@ -97,6 +100,16 @@ bool read_profile(const std::wstring& path, Profile& profile, std::string& error
     temporary = 0;
     number("jobs_end", temporary);
     if (temporary) profile.jobs_end = static_cast<uint32_t>(temporary);
+    number("fake_datamodel", profile.fake_datamodel);
+    temporary = 0;
+    number("real_datamodel", temporary);
+    if (temporary) profile.real_datamodel = static_cast<uint32_t>(temporary);
+    temporary = 0;
+    number("dm_children_container", temporary);
+    if (temporary) profile.dm_children_container = static_cast<uint32_t>(temporary);
+    temporary = 0;
+    number("sc_lua_state", temporary);
+    if (temporary) profile.sc_lua_state = static_cast<uint32_t>(temporary);
     return true;
 }
 
@@ -111,7 +124,6 @@ int wmain(int argc, wchar_t** argv) {
     Profile profile;
     bool suspend_all = false;
     bool erase_headers = true;
-    bool stealth = false;
 
     for (int index = 1; index < argc; ++index) {
         const std::wstring argument = argv[index];
@@ -187,8 +199,6 @@ int wmain(int argc, wchar_t** argv) {
             suspend_all = true;
         } else if (argument == L"--no-erase") {
             erase_headers = false;
-        } else if (argument == L"--stealth") {
-            stealth = true;
         } else {
             std::fwprintf(stderr, L"Unknown argument: %s\n", argument.c_str());
             print_usage();
@@ -256,7 +266,7 @@ int wmain(int argc, wchar_t** argv) {
     options.args.pipe_name[0] = 0;
     options.args.magic = exeki::kLaunchMagic;
     options.args.version = exeki::kLaunchVersion;
-    options.args.flags = stealth ? exeki::kFlagStealthThreads : 0;
+    options.args.flags = 0;
     options.args.offset_nilobject = profile.nilobject;
     options.args.offset_dummynode = profile.dummynode;
     options.args.offset_get_lua_state = profile.get_lua_state;
@@ -269,6 +279,10 @@ int wmain(int argc, wchar_t** argv) {
     options.args.offset_job_script_context = profile.job_script_context;
     options.args.offset_jobs_begin = profile.jobs_begin;
     options.args.offset_jobs_end = profile.jobs_end;
+    options.args.offset_fake_datamodel = profile.fake_datamodel;
+    options.args.offset_real_datamodel = profile.real_datamodel;
+    options.args.offset_dm_children_container = profile.dm_children_container;
+    options.args.offset_sc_lua_state = profile.sc_lua_state;
     options.args.target_base = executable->base;
     strncpy_s(options.args.client_version, client_version.c_str(), _TRUNCATE);
 

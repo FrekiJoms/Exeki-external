@@ -190,27 +190,3 @@ add_dependencies(exeki-injection-test exeki-payload)
 enable_testing()
 add_test(NAME exeki-injection COMMAND $<TARGET_FILE:exeki-injection-test> $<TARGET_FILE:exeki-payload>)
 set_tests_properties(exeki-injection PROPERTIES WORKING_DIRECTORY $<TARGET_FILE_DIR:exeki-payload>)
-
-
-add_executable(exeki-external-host
-  external_host/main.cpp
-  injector/process.cpp
-  injector/json.cpp
-)
-target_include_directories(exeki-external-host PRIVATE )
-target_link_libraries(exeki-external-host PRIVATE
-  exeki-luau-compiler
-  exeki-luau-ast
-  exeki-luau-bytecode
-  exeki-luau-vm
-  exeki-luau-common
-  kernel32
-  user32
-  advapi32
-  ntdll
-)
-target_compile_features(exeki-external-host PRIVATE cxx_std_17)
-target_compile_definitions(exeki-external-host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_compile_options(exeki-external-host PRIVATE /W4 /permissive- /utf-8 /EHsc)
-set_target_properties(exeki-external-host PROPERTIES OUTPUT_NAME "exeki-external-host")
-target_link_options(exeki-external-host PRIVATE /INCREMENTAL:NO)

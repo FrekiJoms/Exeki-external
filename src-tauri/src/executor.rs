@@ -202,6 +202,47 @@ fn resource_or_dev(app: &AppHandle, rel: &str, dev: &str) -> Result<PathBuf, Str
     Err(format!("Missing {rel}. Build the executor helpers first."))
 }
 
+// Bundled profiles, newest first. Attach selects the profile whose pinned
+// client_version matches the selected process; an unknown future client
+// version fails with guidance instead of silently using stale RVAs.
+const PROFILE_FILES: &[&str] = &["roblox-0.750.json", "roblox-0.749.json"];
+
+fn profile_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for name in PROFILE_FILES {
+        let rel = format!("executor/{name}");
+        let dev = format!("executor/profiles/{name}");
+        if let Ok(path) = resource_or_dev(app, &rel, &dev) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn select_profile_for_version(app: &AppHandle, client_version: &str) -> Result<PathBuf, String> {
+    let candidates = profile_candidates(app);
+    if candidates.is_empty() {
+        return Err("No bundled Roblox profile was found. Rebuild the executor helpers.".to_string());
+    }
+    let mut supported: Vec<String> = Vec::new();
+    for profile in &candidates {
+        let expected = profile_expected_version(profile);
+        if let Some(expected) = &expected {
+            supported.push(expected.clone());
+            if client_version.eq_ignore_ascii_case(expected) {
+                return Ok(profile.clone());
+            }
+        }
+    }
+    // No exact match: if there is exactly one bundled profile, keep the old
+    // mismatch error naming it; otherwise list every supported version.
+    Err(format!(
+        "Roblox client version mismatch. Selected process is {} but this build supports {}. Update the profile/signatures before attaching.",
+        if client_version.is_empty() || client_version == "unknown" { "unknown" } else { client_version },
+        supported.join(", ")
+    ))
+}
+
 fn profile_expected_version(profile: &PathBuf) -> Option<String> {
     let text = std::fs::read_to_string(profile).ok()?;
     // `client_version` is the version-... directory name. `client` is a display
@@ -345,17 +386,7 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
 
     let injector = resource_or_dev(&app, "executor/exeki-injector.exe", "executor/build/Release/exeki-injector.exe")?;
     let payload = resource_or_dev(&app, "executor/exeki-payload.dll", "executor/build/Release/exeki-payload.dll")?;
-    let profile = resource_or_dev(&app, "executor/roblox-0.749.json", "executor/profiles/roblox-0.749.json")?;
-
-    if let Some(expected) = profile_expected_version(&profile) {
-        if !process.client_version.eq_ignore_ascii_case(&expected) {
-            return Err(format!(
-                "Roblox client version mismatch. Selected process is {} but this build supports {}. Update the profile/signatures before attaching.",
-                if process.client_version.is_empty() || process.client_version == "unknown" { "unknown" } else { &process.client_version },
-                expected
-            ));
-        }
-    }
+    let profile = select_profile_for_version(&app, &process.client_version)?;
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -197,8 +197,11 @@ DWORD section_protection_wx(uint32_t characteristics) {
     const bool execute = (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
     const bool read = (characteristics & IMAGE_SCN_MEM_READ) != 0;
     const bool write = (characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+    // Uninitialized data (.bss) must be writable regardless of the READ flag:
+    // payload/startup code writes zero-fill storage on first touch.
+    const bool uninitialized = (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
     if (execute) return read ? PAGE_EXECUTE_READ : PAGE_EXECUTE;
-    if (write) return PAGE_READWRITE;
+    if (write || uninitialized) return PAGE_READWRITE;
     if (read) return PAGE_READONLY;
     return PAGE_READONLY;
 }
@@ -249,6 +252,11 @@ std::vector<ThreadInfo> snapshot_threads(DWORD pid) {
     return threads;
 }
 
+// Rank hijack candidates by *suspended RIP*, not thread start address.
+// Research consensus: hijacking a thread parked in ntdll waits (NtWaitForSingleObject
+// etc.) has a stack/register state unsuited to forced redirection and crashes/freezes;
+// a thread currently executing inside RobloxPlayerBeta.exe is the viable candidate.
+// Suspends each candidate briefly to read its RIP; state is restored before returning.
 std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& modules) {
     std::vector<ThreadInfo> threads = snapshot_threads(pid);
     if (threads.empty()) return {};
@@ -257,25 +265,49 @@ std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& mo
         return left.created < right.created;
     });
 
-    std::vector<DWORD> candidates;
-    const RemoteModule* ntdll = find_module(modules, "ntdll.dll");
+    const RemoteModule* player = find_module(modules, "robloxplayerbeta.exe");
+    const uint64_t player_begin = player ? player->base : 0;
+    const uint64_t player_end = player ? player->base + player->size : 0;
 
-    // Prefer ntdll-started worker threads (often parked in waits).
-    for (size_t index = 1; index < threads.size(); ++index) {
-        const ThreadInfo& info = threads[index];
-        if (ntdll && info.start >= ntdll->base && info.start < ntdll->base + ntdll->size) {
-            candidates.push_back(info.id);
+    struct Scored {
+        DWORD id = 0;
+        uint64_t rip = 0;
+        bool in_player = false;
+        size_t order = 0;
+    };
+    std::vector<Scored> scored;
+    scored.reserve(threads.size());
+
+    for (size_t index = 0; index < threads.size(); ++index) {
+        Scored entry;
+        entry.id = threads[index].id;
+        entry.order = index;
+        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.id);
+        if (thread) {
+            if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(thread, &ctx)) {
+                    entry.rip = ctx.Rip;
+                    entry.in_player = player && entry.rip >= player_begin && entry.rip < player_end;
+                }
+                ResumeThread(thread);
+            }
+            CloseHandle(thread);
         }
+        scored.push_back(entry);
     }
-    // Then any non-oldest thread.
-    for (size_t index = 1; index < threads.size(); ++index) {
-        const DWORD id = threads[index].id;
-        if (std::find(candidates.begin(), candidates.end(), id) == candidates.end()) candidates.push_back(id);
-    }
-    // Last resort: oldest thread.
-    if (!threads.empty()) {
-        const DWORD oldest = threads.front().id;
-        if (std::find(candidates.begin(), candidates.end(), oldest) == candidates.end()) candidates.push_back(oldest);
+
+    std::sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
+        if (a.in_player != b.in_player) return a.in_player > b.in_player;
+        return a.order < b.order;
+    });
+
+    std::vector<DWORD> candidates;
+    candidates.reserve(scored.size());
+    for (const Scored& entry : scored) {
+        // Keep every thread as a fallback (oldest included), best RIP first.
+        candidates.push_back(entry.id);
     }
     return candidates;
 }

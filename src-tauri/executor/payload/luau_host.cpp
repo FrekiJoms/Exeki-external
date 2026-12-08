@@ -53,14 +53,23 @@ struct Config {
     uint32_t jobs_end = 0;
     uint32_t require_bypass = 0;
     uint32_t job_script_context = 0;
+    uint64_t fake_datamodel = 0;
+    uint32_t real_datamodel = 0;
+    uint32_t dm_children_container = 0;
+    uint32_t sc_lua_state = 0;
 };
+
+// Local fallbacks used only when profile sentinels are 0 (unverified build).
+// Their addresses are passed to the vendored VM in place of client sentinels.
+alignas(16) static TValue g_local_nil_value{};
+alignas(16) static LuaNode g_local_dummy_node{};
 
 Config g_config;
 std::shared_ptr<Pipe> g_pipe;
 HostEmitter g_emitter;
 std::atomic<bool> g_ready{false};
 std::atomic<bool> g_shutdown{false};
-std::thread g_warmup;
+bool g_warmup_started = false;
 lua_State* g_root = nullptr;
 
 struct RunState {
@@ -375,109 +384,252 @@ bool validate_profile(std::string& error) {
         error = "The Roblox image base was not supplied.";
         return false;
     }
-    if (!g_config.nil_object || !g_config.dummy_node || !g_config.opcode_table ||
-        !g_config.get_lua_state || !g_config.whjs_vtable || !g_config.task_scheduler ||
-        !g_config.luau_execute) {
-        error = "The runtime profile is missing one or more required offsets.";
-        return false;
-    }
-    if (!g_config.jobs_begin || !g_config.jobs_end || !g_config.require_bypass ||
-        !g_config.job_script_context) {
-        error = "The runtime profile is missing one or more structural offsets.";
-        return false;
-    }
     if (!readable(g_config.target_base, 0x1000)) {
         error = "The Roblox image base is not readable.";
         return false;
     }
 
     const auto byte = [](uint64_t address) { return *reinterpret_cast<const uint8_t*>(address); };
-    if (!readable(g_config.nil_object, 1) || byte(g_config.nil_object) != 0) {
-        error = "LuaO_NilObject does not look like the nil sentinel.";
+
+    // Sentinel objects: prefer client RVAs when supplied and valid.
+    // A profile field of 0 (or an invalid sentinel) falls back to a local
+    // object rather than failing the whole attach on an unverified build.
+    if (g_config.nil_object && readable(g_config.nil_object, 1) && byte(g_config.nil_object) == 0) {
+        // client nil sentinel accepted
+    } else {
+        g_config.nil_object = reinterpret_cast<uint64_t>(&g_local_nil_value);
+        g_local_nil_value.tt = LUA_TNIL;
+    }
+    if (g_config.dummy_node && readable(g_config.dummy_node, 1) && byte(g_config.dummy_node) == 0) {
+        // client dummy node accepted
+    } else {
+        g_config.dummy_node = reinterpret_cast<uint64_t>(&g_local_dummy_node);
+        g_local_dummy_node.val.tt = LUA_TNIL;
+        g_local_dummy_node.key.tt = LUA_TDEADKEY;
+    }
+
+    // Opcode table is required for bytecode encoding. A missing/invalid table
+    // is fatal (encoding with a wrong table corrupts every instruction).
+    if (!g_config.opcode_table || !readable(g_config.opcode_table, 256)) {
+        error = "The opcode lookup table is not readable (profile missing/zero).";
         return false;
     }
-    if (!readable(g_config.dummy_node, 1) || byte(g_config.dummy_node) != 0) {
-        error = "LuaH_DummyNode does not look like the empty table node.";
-        return false;
-    }
-    if (!readable(g_config.opcode_table, 256)) {
-        error = "The opcode lookup table is not readable.";
-        return false;
-    }
-    uint8_t seen[256] = {};
-    size_t distinct = 0;
-    for (size_t index = 0; index < 256; ++index) {
-        const uint8_t value = byte(g_config.opcode_table + index);
-        if (!seen[value]) {
-            seen[value] = 1;
-            ++distinct;
+    {
+        uint8_t seen[256] = {};
+        size_t distinct = 0;
+        for (size_t index = 0; index < 256; ++index) {
+            const uint8_t value = byte(g_config.opcode_table + index);
+            if (!seen[value]) {
+                seen[value] = 1;
+                ++distinct;
+            }
+        }
+        if (distinct < 8) {
+            error = "The opcode lookup table does not look like an opcode permutation.";
+            return false;
         }
     }
-    if (distinct < 8) {
-        error = "The opcode lookup table does not look like an opcode permutation.";
-        return false;
+
+    // Function RVAs are best-effort. get_lua_state is only used when nonzero
+    // and readable; luau_execute falls back to the vendored executor when 0
+    // (SetRuntimeOffsets accepts a null client execute pointer).
+    if (g_config.get_lua_state && !readable(g_config.get_lua_state, 16)) {
+        g_config.get_lua_state = 0;
     }
-    if (!readable(g_config.get_lua_state, 16) || !readable(g_config.luau_execute, 16)) {
-        error = "A required Roblox function address is not readable.";
-        return false;
-    }
-    if (!readable(g_config.task_scheduler, sizeof(uint64_t))) {
-        error = "The TaskScheduler global is not readable.";
-        return false;
+    if (g_config.task_scheduler && !readable(g_config.task_scheduler, sizeof(uint64_t))) {
+        g_config.task_scheduler = 0;
     }
     return true;
 }
 
-uint64_t find_script_context() {
-    uint64_t scheduler = 0;
-    if (!read_value(g_config.task_scheduler, scheduler) || !scheduler) return 0;
+// --- Read helpers for discovery (in-process, guarded by readable()) ---
 
-    uint64_t begin = 0;
-    uint64_t end = 0;
-    if (!read_value(scheduler + g_config.jobs_begin, begin)) return 0;
-    if (!read_value(scheduler + g_config.jobs_end, end)) return 0;
-    if (!begin || end <= begin) return 0;
+bool read_cstring(uint64_t address, std::string& out, size_t max_len = 256) {
+    out.clear();
+    for (size_t i = 0; i < max_len; ++i) {
+        if (!readable(address + i, 1)) return false;
+        const char c = *reinterpret_cast<const char*>(address + i);
+        if (c == '\0') return true;
+        out.push_back(c);
+    }
+    return false;
+}
 
+std::string instance_class_name(uint64_t instance) {
+    uint64_t descriptor = 0;
+    if (!read_value(instance + 0x18, descriptor) || !descriptor) return {};
+    uint64_t name_ptr = 0;
+    if (!read_value(descriptor + 0x08, name_ptr) || !name_ptr) return {};
+    std::string name;
+    if (!read_cstring(name_ptr, name)) return {};
+    for (char c : name) {
+        if (c < 32 || c >= 127) return {};
+    }
+    return name;
+}
+
+bool looks_like_lua_state(lua_State* L) {
+    if (!L || !readable(reinterpret_cast<uint64_t>(L), sizeof(lua_State))) return false;
+    const uint64_t base = reinterpret_cast<uint64_t>(L);
+    if (!readable(base, 0x88)) return false;
+    _try {
+        if (L->gch.tt != LUA_TTHREAD) return false;
+        if (L->status != LUA_OK && L->status != LUA_YIELD) return false;
+        if (!L->global || !L->stack || !L->base || !L->top || !L->stack_last) return false;
+        if (!L->gt) return false;
+        global_State* g = L->global;
+        if (!readable(reinterpret_cast<uint64_t>(g), sizeof(global_State))) return false;
+        if (g->mainthread != L) return false;
+        if (!(L->stack <= L->base && L->base <= L->top && L->top <= L->stack_last)) return false;
+        if (!L->ci || !L->base_ci) return false;
+        if (g->GCthreshold == 0 || g->totalbytes == 0) return false;
+        return true;
+    } _except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off) {
+    if (!field_off) return nullptr;
+    uint64_t raw = 0;
+    if (!read_value(base_addr + field_off, raw) || !raw) return nullptr;
+    auto* candidate = reinterpret_cast<lua_State*>(raw);
+    return looks_like_lua_state(candidate) ? candidate : nullptr;
+}
+
+lua_State* scan_for_lua_state(uint64_t script_context) {
+    if (!script_context) return nullptr;
+    if (g_config.sc_lua_state) {
+        if (lua_State* s = probe_state_pointer_slot(script_context, g_config.sc_lua_state)) return s;
+    }
+    // One-level scan: state reachable from ScriptContext fields or one hop.
+    // Bounded and read-only; avoids calling an unverified getter.
+    constexpr uint32_t kScanSpan = 0x2000;
+    for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+        uint64_t direct = 0;
+        if (!read_value(script_context + off, direct) || !direct) continue;
+        auto* candidate = reinterpret_cast<lua_State*>(direct);
+        if (looks_like_lua_state(candidate)) return candidate;
+    }
+    for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+        uint64_t holder = 0;
+        if (!read_value(script_context + off, holder) || !holder || holder == script_context) continue;
+        if (!readable(holder, 8)) continue;
+        for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
+            uint64_t direct = 0;
+            if (!read_value(holder + inner, direct) || !direct) continue;
+            auto* candidate = reinterpret_cast<lua_State*>(direct);
+            if (looks_like_lua_state(candidate)) return candidate;
+        }
+    }
+    return nullptr;
+}
+
+uint64_t find_script_context_via_fake_datamodel() {
+    if (!g_config.fake_datamodel || !g_config.real_datamodel || !g_config.dm_children_container) return 0;
+    uint64_t fake = 0;
+    if (!read_value(g_config.target_base + g_config.fake_datamodel, fake) || !fake) return 0;
+    uint64_t dm = 0;
+    if (!read_value(fake + g_config.real_datamodel, dm) || !dm) return 0;
+    uint64_t container = 0;
+    if (!read_value(dm + g_config.dm_children_container, container) || !container) return 0;
+    uint64_t begin = 0, end = 0;
+    if (!read_value(container, begin) || !read_value(container + sizeof(uint64_t), end)) return 0;
+    if (!begin || end <= begin || (end - begin) % sizeof(uint64_t) != 0) return 0;
+    // Container entries are 16 bytes (ptr + tag/flags in some builds); the
+    // children vector itself is (begin,end) of 16-byte entries when the span
+    // is a multiple of 16, otherwise 8-byte entries. Try 16 first, then 8.
     const uint64_t span = end - begin;
-    if (span % sizeof(uint64_t) != 0) return 0;
-    const uint64_t count = span / sizeof(uint64_t);
-    if (!count || count > 8192) return 0;
-
-    for (uint64_t index = 0; index < count; ++index) {
-        uint64_t job = 0;
-        if (!read_value(begin + index * sizeof(uint64_t), job) || !job) continue;
-        uint64_t vtable = 0;
-        if (!read_value(job, vtable)) continue;
-        if (vtable != g_config.target_base + g_config.whjs_vtable) continue;
-
-        uint64_t script_context = 0;
-        if (!read_value(job + g_config.job_script_context, script_context) || !script_context) continue;
-        if (!readable(script_context, 0x1000)) continue;
-        return script_context;
+    const uint64_t strides[2] = {16, 8};
+    for (uint64_t stride : strides) {
+        if (span % stride != 0) continue;
+        const uint64_t count = span / stride;
+        if (!count || count > 8192) continue;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t child = 0;
+            if (!read_value(begin + i * stride, child) || !child) continue;
+            if (instance_class_name(child) == "ScriptContext") return child;
+        }
     }
     return 0;
 }
 
-lua_State* find_lua_state(uint64_t script_context) {
-    if (!readable(script_context + g_config.require_bypass, 1)) return nullptr;
-    *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
+// SEH-guarded call into the client getter. An unverified RVA can fault;
+// guarding contains it to a failed attach instead of a client crash.
+struct GetterCallResult {
+    bool faulted = false;
+    lua_State* state = nullptr;
+};
 
+GetterCallResult call_get_lua_state_guarded(uint64_t script_context) {
+    GetterCallResult result;
+    if (!g_config.get_lua_state) return result;
     using Getter = lua_State*(__fastcall*)(uint64_t, uint64_t*, uint64_t*);
     const auto getter = reinterpret_cast<Getter>(g_config.get_lua_state);
     uint64_t null_identity = 0;
     uint64_t null_script = 0;
-    lua_State* state = getter(script_context, &null_identity, &null_script);
-    if (!state || !readable(reinterpret_cast<uint64_t>(state), sizeof(lua_State))) return nullptr;
-
-    const int stack_size = state->stacksize;
-    if (state->status != LUA_OK || !state->stack || stack_size <= 0 || stack_size > 1'000'000) {
-        return nullptr;
+    __try {
+        result.state = getter(script_context, &null_identity, &null_script);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        result.faulted = true;
+        result.state = nullptr;
     }
-    if (!readable(reinterpret_cast<uint64_t>(state->stack), sizeof(TValue) * 8)) return nullptr;
-    if (!readable(reinterpret_cast<uint64_t>(state->global), sizeof(global_State))) return nullptr;
-    return state;
+    return result;
 }
 
+uint64_t find_script_context() {
+    if (g_config.task_scheduler && g_config.jobs_begin && g_config.jobs_end &&
+        g_config.whjs_vtable && g_config.job_script_context) {
+        uint64_t scheduler = 0;
+        if (read_value(g_config.task_scheduler, scheduler) && scheduler) {
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            if (read_value(scheduler + g_config.jobs_begin, begin) &&
+                read_value(scheduler + g_config.jobs_end, end) &&
+                begin && end > begin) {
+                const uint64_t span = end - begin;
+                if (span % sizeof(uint64_t) == 0) {
+                    const uint64_t count = span / sizeof(uint64_t);
+                    if (count && count <= 8192) {
+                        for (uint64_t index = 0; index < count; ++index) {
+                            uint64_t job = 0;
+                            if (!read_value(begin + index * sizeof(uint64_t), job) || !job) continue;
+                            uint64_t vtable = 0;
+                            if (!read_value(job, vtable)) continue;
+                            if (vtable != g_config.target_base + g_config.whjs_vtable) continue;
+
+                            uint64_t script_context = 0;
+                            if (!read_value(job + g_config.job_script_context, script_context) || !script_context) continue;
+                            if (!readable(script_context, 0x1000)) continue;
+                            return script_context;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback that survives scheduler/job layout changes across updates.
+    return find_script_context_via_fake_datamodel();
+}
+lua_State* find_lua_state(uint64_t script_context) {
+    if (!script_context) return nullptr;
+
+    // 1) Read-only scan first (no client call). Rejects false positives via
+    //    strict lua_State + global->mainthread identity validation.
+    if (lua_State* scanned = scan_for_lua_state(script_context)) return scanned;
+
+    // 2) Client getter, guarded. Only attempted when the profile supplies a
+    //    nonzero RVA; SEH contains faults from stale RVAs.
+    if (g_config.require_bypass && readable(script_context + g_config.require_bypass, 1)) {
+        *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
+    }
+    const GetterCallResult called = call_get_lua_state_guarded(script_context);
+    if (called.faulted) return nullptr;
+    lua_State* state = called.state;
+    if (!state) return nullptr;
+    if (!looks_like_lua_state(state)) return nullptr;
+    return state;
+}
 static std::wstring widen_utf8(const std::string& value) {
     if (value.empty()) return {};
     const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
@@ -903,7 +1055,7 @@ void warmup_loop() {
             return;
         }
         for (int tick = 0; tick < 20 && !g_shutdown.load(); ++tick) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            Sleep(50);
         }
     }
 }
@@ -911,7 +1063,7 @@ void warmup_loop() {
 }  // namespace
 
 bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmitter emitter, std::string& error) {
-    if (g_warmup.joinable()) {
+    if (g_warmup_started) {
         error = "The executor host is already initialized.";
         return false;
     }
@@ -928,6 +1080,10 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     g_config.jobs_end = args.offset_jobs_end;
     g_config.require_bypass = args.offset_require_bypass;
     g_config.job_script_context = args.offset_job_script_context;
+    g_config.fake_datamodel = args.offset_fake_datamodel;
+    g_config.real_datamodel = args.offset_real_datamodel;
+    g_config.dm_children_container = args.offset_dm_children_container;
+    g_config.sc_lua_state = args.offset_sc_lua_state;
 
     if (!validate_profile(error)) return false;
 
@@ -939,25 +1095,18 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     g_ready.store(false);
     g_shutdown.store(false);
 
-    try {
-        g_warmup = std::thread(warmup_loop);
-    } catch (const std::exception& exception) {
-        error = std::string("Could not start the Roblox locator thread: ") + exception.what();
-        return false;
-    }
+    // Run warmup inline: HostInitialize is called from the timer-queue worker
+    // (trusted TppWorkerThread), so spawning another std::thread here would
+    // reintroduce the untrusted-start problem. Blocks until ready/timeout.
+    g_warmup_started = true;
+    warmup_loop();
     return true;
 }
 
 void HostShutdown() {
     g_shutdown.store(true);
     g_ready.store(false);
-    if (g_warmup.joinable()) {
-        if (g_warmup.get_id() != std::this_thread::get_id()) {
-            g_warmup.join();
-        } else {
-            g_warmup.detach();
-        }
-    }
+    // Warmup ran inline during HostInitialize; nothing to join.
     std::lock_guard<std::mutex> lock(g_state_mutex);
     for (const auto& entry : g_runs) {
         if (entry.second) entry.second->cancelled.store(true);

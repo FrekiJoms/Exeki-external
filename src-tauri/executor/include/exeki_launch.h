@@ -9,7 +9,7 @@ namespace exeki {
 // explicitly contains "rva". The structure must stay POD and pointer aligned.
 constexpr uint32_t kLaunchMagic = 0x4558454B;  // 'EXEK'
 constexpr uint32_t kLaunchVersion = 5;
-constexpr uint32_t kFlagWhitelist = 1u << 0;
+// kFlagWhitelist removed: page whitelisting was never implemented.
 constexpr uint32_t kFlagEraseHeaders = 1u << 1;
 constexpr uint32_t kFlagStealthThreads = 1u << 2;
 
@@ -82,11 +82,9 @@ struct LaunchArgs {
     uint32_t offset_jobs_end = 0;
     uint32_t reserved2 = 0;
 
-    // Optional Hyperion page whitelist. All offsets are resolved by the
-    // injector before the payload starts.
-    uint64_t whitelist_insert = 0; // internal std::unordered_set::insert
-    uint64_t whitelist_set = 0;    // internal set instance
-    uint64_t page_hash = 0;
+    // Reserved: formerly Hyperion page-whitelist fields (never populated;
+    // injector/payload do not use page whitelisting. Kept for ABI stability.)
+    uint64_t reserved_whitelist[3] = {};
     uint64_t page_mask = 0xFFFFFFFFFFFFF000ull;
     uint32_t page_shift = 12;
     uint32_t reserved3 = 0;
@@ -99,6 +97,15 @@ struct LaunchArgs {
     uint64_t fn_tls_alloc = 0;
     uint64_t fn_tls_set_value = 0;
     uint64_t fn_virtual_alloc = 0;
+
+    // Version-resilient discovery (appended; 0 = feature disabled).
+    // FakeDataModel.Pointer RVA + RealDataModel offset let the payload find
+    // ScriptContext via the DataModel children (class-name "ScriptContext")
+    // when scheduler/job RVAs are stale after a client update.
+    uint64_t offset_fake_datamodel = 0;
+    uint32_t offset_real_datamodel = 0;
+    uint32_t offset_dm_children_container = 0; // Instance children container field (e.g. 0x70)
+    uint32_t offset_sc_lua_state = 0;           // ScriptContext -> holder/state field if known (0 = scan)
 };
 
 static_assert(sizeof(LaunchArgs) % 8 == 0, "LaunchArgs must stay pointer aligned");
