@@ -1023,6 +1023,8 @@ uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out
                         uint64_t desc = s + i;
                         uint64_t name_ptr = 0, fn = 0;
                         if (!read_at(desc + 0x08, name_ptr) || !name_ptr) continue;
+                        uint8_t name_probe = 0;
+                        if (!read_mem(name_ptr, &name_probe, sizeof(name_probe))) continue; // name pointer must be readable
                         if (!read_at(desc + kRaycastBoundFn, fn)) continue;
                         if (!fn || !is_exec_protect(query_protect(fn))) continue;
                         if (name_out) {
