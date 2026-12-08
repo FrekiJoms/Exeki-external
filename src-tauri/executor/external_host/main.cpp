@@ -1008,7 +1008,7 @@ uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out
         uint64_t next = rb + rs;
         uint64_t re_ = next < end ? next : end;
         if (re_ <= addr) break;
-        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && !is_exec_protect(mbi.Protect);
+        bool usable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && !is_exec_protect(mbi.Protect) && mbi.Protect == PAGE_READWRITE;
         if (usable) {
             uint64_t s = rb > base ? rb : base;
             uint64_t e = re_;
@@ -1022,7 +1022,7 @@ uint64_t find_any_bound_desc(uint64_t base, uint64_t size, std::string* name_out
                         if (vt < base || vt >= base + size) continue;
                         uint64_t desc = s + i;
                         uint64_t name_ptr = 0, fn = 0;
-                        if (!read_at(desc + 0x08, name_ptr)) continue;
+                        if (!read_at(desc + 0x08, name_ptr) || !name_ptr) continue;
                         if (!read_at(desc + kRaycastBoundFn, fn)) continue;
                         if (!fn || !is_exec_protect(query_protect(fn))) continue;
                         if (name_out) {
