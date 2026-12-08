@@ -74,6 +74,7 @@ constexpr uint64_t kStateStack = 0x50;
 constexpr uint64_t kStateBase = 0x58;
 constexpr uint64_t kStateTop = 0x60;
 constexpr uint64_t kStateBaseCi = 0x70;
+constexpr uint64_t kStateGt = 0x78; // confirmed by luaE_newthread/getfenv: L->gt
 
 // Global-state offsets (live-confirmed where noted).
 constexpr uint64_t kGlobalGCthreshold = 0x00;
@@ -159,6 +160,8 @@ uint64_t g_nt_continue = 0;
 
 uint8_t g_opcode_lookup[256] = {};
 uint64_t g_null_cell = 0;
+uint64_t g_identity_cell = 0;
+uint64_t g_script_cell = 0;
 uint64_t g_max_caps_cell = 0;
 
 std::atomic<bool> g_ready{false};
@@ -1187,40 +1190,86 @@ static bool looks_like_table(uint64_t table) {
 
 static bool probe_state_gt(uint64_t state, uint64_t& gt_out) {
     gt_out = 0;
-    // Prefer offsets near the known live layout; avoid colliding with confirmed fields.
-    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x90, 0x68, 0x98, 0xA0, 0xA8, 0xB0};
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v) || !v) continue;
-        if (looks_like_table(v)) {
-            gt_out = v;
-            return true;
-        }
+    uint64_t v = 0;
+    if (!read_at(state + kStateGt, v) || !v) return false;
+    gt_out = v;
+    return true;
+}
+
+static bool looks_like_lua_state(uint64_t L) {
+    if (!L) return false;
+    uint8_t status = 1;
+    uint8_t isactive = 0;
+    uint64_t ci = 0;
+    uint64_t stack_last = 0;
+    uint64_t global = 0;
+    uint64_t stack = 0;
+    uint64_t base = 0;
+    uint64_t top = 0;
+    uint64_t base_ci = 0;
+    uint64_t gt = 0;
+    uint32_t nCcalls_pair = 0;
+
+    if (!read_at(L + kStateStatus, status)) return false;
+    if (status != LUA_OK && status != LUA_YIELD) return false;
+    read_at(L + kStateIsActive, isactive); // readable check; not required
+    if (!read_at(L + kStateNccalls, nCcalls_pair)) return false;
+    if (!read_at(L + kStateCi, ci) || !ci) return false;
+    if (!read_at(L + kStateStackLast, stack_last) || !stack_last) return false;
+    if (!read_at(L + kStateGlobal, global) || !global) return false;
+    if (!read_at(L + kStateStack, stack) || !stack) return false;
+    if (!read_at(L + kStateBase, base) || !base) return false;
+    if (!read_at(L + kStateTop, top) || !top) return false;
+    if (!read_at(L + kStateBaseCi, base_ci) || !base_ci) return false;
+    if (!read_at(L + kStateGt, gt) || !gt) return false;
+
+    if (stack > base || base > top || top > stack_last) return false;
+    if (stack_last <= stack || top < base) return false;
+
+    uint64_t mainthread = 0;
+    if (!read_at(global + kGlobalMainThread, mainthread) || !mainthread) return false;
+    if (mainthread != L) {
+        uint8_t probe = 0;
+        if (!read_at(mainthread, probe)) return false;
     }
-    // Fallback: any readable pointer-valued field that looks like a table.
-    for (uint64_t off = 0x68; off <= 0x100; off += 8) {
+
+    uint8_t gt_probe = 0;
+    if (!read_at(gt, gt_probe)) return false;
+    return true;
+}
+
+static bool probe_script_context_for_lua_state(uint64_t script_context, uint64_t& root) {
+    root = 0;
+    if (!script_context) return false;
+
+    auto check_slot = [&](uint64_t slot) -> bool {
         uint64_t v = 0;
-        if (!read_at(state + off, v) || !v) continue;
-        if (looks_like_table(v)) {
-            gt_out = v;
-            return true;
+        if (!read_at(slot, v) || !v) return false;
+        if (looks_like_lua_state(v)) { root = v; return true; }
+        return false;
+    };
+
+    // Scan direct pointers stored in ScriptContext.
+    for (uint64_t off = 0; off + sizeof(uint64_t) <= 0x800; off += 8) {
+        if (check_slot(script_context + off)) return true;
+    }
+
+    // Scan one pointer level deep (for wrapped Lua state holders).
+    for (uint64_t off = 0; off + sizeof(uint64_t) <= 0x800; off += 8) {
+        uint64_t p = 0;
+        if (!read_at(script_context + off, p) || !p || p == script_context) continue;
+        uint8_t probe = 0;
+        if (!read_at(p, probe)) continue;
+        for (uint64_t inner = 0; inner + sizeof(uint64_t) <= 0x200; inner += 8) {
+            if (check_slot(p + inner)) return true;
         }
     }
     return false;
 }
 
-static bool read_state_userdata_ptr_slot(uint64_t state, uint64_t& slot_out) {
-    // Find which slot holds userdata by probing: prefer non-null heap pointer, else first readable zero.
-    static const uint64_t candidates[] = {0x78, 0x80, 0x88, 0x68, 0x90, 0x98, 0xA0, 0xA8, 0xB0};
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (!read_at(state + off, v)) continue;
-        if (v >= 0x10000) { slot_out = state + off; return true; }
-    }
-    for (uint64_t off : candidates) {
-        uint64_t v = 0;
-        if (read_at(state + off, v) && v == 0) { slot_out = state + off; return true; }
-    }
+static bool read_state_userdata_ptr_slot(uint64_t /*state*/, uint64_t& /*slot_out*/) {
+    // Fail closed: live 0.749 `userdata` offset is not verified.
+    // Known occupied fields include gt +0x78; guessing a slot can write into random memory.
     return false;
 }
 
@@ -1920,12 +1969,18 @@ bool initialize_process(const Profile& profile, std::string& error) {
     if (!g_nt_continue) return false;
 
     g_null_cell = exeki::remote_alloc(g_process, 8, PAGE_READWRITE, error);
+    g_identity_cell = exeki::remote_alloc(g_process, 8, PAGE_READWRITE, error);
+    g_script_cell = exeki::remote_alloc(g_process, 8, PAGE_READWRITE, error);
     g_max_caps_cell = exeki::remote_alloc(g_process, 8, PAGE_READWRITE, error);
-    if (!g_null_cell || !g_max_caps_cell) return false;
+    if (!g_null_cell || !g_identity_cell || !g_script_cell || !g_max_caps_cell) return false;
 
     std::vector<uint8_t> zero(8, 0);
     if (!write_mem(g_null_cell, zero.data(), zero.size())) {
         error = "Could not initialise the null argument cell.";
+        return false;
+    }
+    if (!write_mem(g_identity_cell, zero.data(), zero.size()) || !write_mem(g_script_cell, zero.data(), zero.size())) {
+        error = "Could not initialise Lua-state argument cells.";
         return false;
     }
     const uint64_t all_caps = ~static_cast<uint64_t>(0);
@@ -1969,6 +2024,33 @@ bool find_script_context_from_profile(const Profile& profile, uint64_t& script_c
     return false;
 }
 
+static bool remote_call_self_test(std::string& detail) {
+    detail.clear();
+    uint64_t get_current_process_id = 0;
+    std::string resolve_error;
+    get_current_process_id = exeki::remote_proc_address(g_process, g_modules, "kernel32.dll", "GetCurrentProcessId", resolve_error);
+    if (!get_current_process_id) {
+        resolve_error.clear();
+        get_current_process_id = exeki::remote_proc_address(g_process, g_modules, "kernelbase.dll", "GetCurrentProcessId", resolve_error);
+    }
+    if (!get_current_process_id) {
+        detail = "remote call failed: could not resolve GetCurrentProcessId: " + resolve_error;
+        return false;
+    }
+
+    uint64_t result = 0;
+    std::string call_error;
+    if (!g_caller.call(get_current_process_id, {}, result, call_error, kCallTimeoutMs)) {
+        detail = "remote call failed: GetCurrentProcessId did not complete: " + call_error;
+        return false;
+    }
+    if ((result & 0xFFFFFFFFull) != static_cast<uint64_t>(g_pid)) {
+        detail = "remote call failed: GetCurrentProcessId returned " + std::to_string(result) + ", expected " + std::to_string(g_pid);
+        return false;
+    }
+    return true;
+}
+
 bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t& root, std::string& reason) {
     root = 0;
     reason.clear();
@@ -1982,9 +2064,29 @@ bool locate_root_state(const Profile& profile, uint64_t script_context, uint64_t
     }
 
     uint64_t result = 0;
+
+    // 1) Try read-only discovery first. If we can validate lua_State safely, don't remote-call Roblox.
+    if (probe_script_context_for_lua_state(script_context, result)) {
+        root = result;
+        return true;
+    }
+
+    // 2) Prove remote execution with a harmless call before calling any Luau/Roblox VM function.
+    std::string remote_check;
+    if (!remote_call_self_test(remote_check)) {
+        reason = remote_check;
+        return false;
+    }
+
+    // 3) Fall back to Roblox's get_lua_state only after remote execution is proven.
     std::string error;
-    // 0.749 getLuaState(this, &stateType, &identity) returns lua_State* in rax.
-    if (!g_caller.call(g_get_lua_state, {script_context, g_null_cell, g_null_cell}, result, error)) {
+    // 0.749 getGlobalState(this, &identity, &script) returns lua_State* in rax (verify per build).
+    // Use separate writable cells; don't share one scratch cell for two out/in params.
+    const uint32_t zero32 = 0;
+    const uint64_t zero64 = 0;
+    if (g_identity_cell) write_mem(g_identity_cell, &zero32, sizeof(zero32));
+    if (g_script_cell) write_mem(g_script_cell, &zero64, sizeof(zero64));
+    if (!g_caller.call(g_get_lua_state, {script_context, g_identity_cell ? g_identity_cell : g_null_cell, g_script_cell ? g_script_cell : g_null_cell}, result, error)) {
         reason = "get_lua_state call failed: " + error + " (RVA 0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)(g_get_lua_state - g_base)); return std::string(b);}() + ")";
         return false;
     }
@@ -2037,6 +2139,12 @@ void warmup_worker(const Profile profile) {
                 last_error = "The Roblox Lua state has no global table (gt probe failed after root validation).";
             } else {
                 last_error = "ScriptContext was found, but Lua state not ready: " + (locate_reason.empty() ? "unknown reason" : locate_reason) + ". Join a game and try again.";
+
+                // Fail closed on remote-call failure; don't hammer a potentially corrupted/process-protected state.
+                if (locate_reason.rfind("remote call failed", 0) == 0 ||
+                    locate_reason.rfind("get_lua_state call failed", 0) == 0) {
+                    break;
+                }
             }
         }
 
