@@ -1326,9 +1326,12 @@ bool configure_thread_extra_space(uint64_t thread, std::string& error) {
 
     const uint64_t identity = 8;
     const uint64_t capabilities = g_max_caps_cell;
-    if (!write_mem(userdata + kExtraIdentity, &identity, sizeof(identity)) ||
-        !write_mem(userdata + kExtraCapabilities, &capabilities, sizeof(capabilities))) {
-        error = "Could not set the thread identity/capabilities.";
+    const bool identity_ok = write_mem(userdata + kExtraIdentity, &identity, sizeof(identity));
+    const bool capabilities_ok = write_mem(userdata + kExtraCapabilities, &capabilities, sizeof(capabilities));
+    if (!identity_ok || !capabilities_ok) {
+        error = "Could not set thread identity/capabilities; userdata=0x" + [&](){ char b[32]; std::snprintf(b,sizeof(b),"%llX",(unsigned long long)userdata); return std::string(b);}() +
+                " identity_ok=" + (identity_ok ? "1" : "0") +
+                " capabilities_ok=" + (capabilities_ok ? "1" : "0");
         return false;
     }
     return true;
