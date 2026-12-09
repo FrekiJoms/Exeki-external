@@ -18,7 +18,7 @@ pub async fn run_script(source: String, app: AppHandle, state: State<'_, AppStat
         return Err("Script source is limited to 1 MiB.".into());
     }
     let remote = state.remote.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::executor::run_remote_script_impl(source, app, remote))
+    tauri::async_runtime::spawn_blocking(move || crate::executor::run_remote_script_impl(source, app, &remote))
         .await
         .map_err(|e| format!("Run task failed: {e}"))?
 }
@@ -26,7 +26,7 @@ pub async fn run_script(source: String, app: AppHandle, state: State<'_, AppStat
 #[tauri::command(rename_all = "camelCase")]
 pub async fn stop_run(run_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let remote = state.remote.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::executor::stop_remote_run_impl(run_id, remote))
+    tauri::async_runtime::spawn_blocking(move || crate::executor::stop_remote_run_impl(run_id, &remote))
         .await
         .map_err(|e| format!("Stop task failed: {e}"))?
 }
