@@ -1,0 +1,197 @@
+# Attach Debugging Log — Roblox 0.750 (`version-70bb79661b974de9`)
+
+Categorized record of the attach failures, root causes (with evidence), fixes,
+and what remains. Commits are on `main`; CI is GitHub Actions
+`.github/workflows/windows.yml` (artifact `exeki-windows-nsis`).
+
+---
+
+## 1. Symptom timeline
+
+| # | Symptom | Stage |
+|---|---------|-------|
+| 1 | Injection fails immediately (`STATUS_INVALID_THREAD`, bootstrap crashes, partial writes) | Pre-`f49a1fe` |
+| 2 | "Attaching external bridge…" takes a long time | `f49a1fe` build |
+| 3 | Clicking **Detach** mid-attach makes the app unresponsive | `f49a1fe` build |
+| 4 | After detach fix: window responsive, but attach sits at a static message | `6f7f23a` |
+| 5 | Stuck at bare `initializing` for minutes (no timeout either) | `c989d54` |
+| 6 | First heartbeat visible (`initializing: locating…`), then silence | `4e93927` |
+| 7 | Heartbeats advance (attempt 1, 2s→10s), then thread vanishes; dialog shows ticking `(Ns)` but never `ready` | `2417aac` / `022f7df` |
+
+## 2. Root causes found (evidence-backed)
+
+### 2.1 Synchronous Tauri commands froze the UI
+`attach_process`/`detach_process`/`run_script` were sync commands → main
+thread. Attach blocked seconds (injector process + up to 30s pipe poll);
+detach blocked on a pipe write. Window unresponsive; detach click unreachable.
+**Fix (`6f7f23a`, `ab43f73`):** async commands on `spawn_blocking` workers;
+session registered *before* injection with a cancel flag so mid-attach
+detach aborts the attach instead of resurrecting it; optimistic frontend
+detach; late warmup events for cancelled sessions dropped in the pipe reader.
+
+### 2.2 Payload warmup blocked the pipe service loop for 60s
+`HostInitialize` ran the locate loop inline; detach commands were never read.
+**Fix (`6f7f23a`):** warmup scheduled on a separate timer-queue worker
+(`HostRunWarmup`); service loop reads commands immediately; `detach` calls
+`HostShutdown`. Shutdown checks added inside the scan loops.
+
+### 2.3 Warmup progress was silently dropped by the Rust reader
+Payload sends status text in the `status` field (`"initializing: …"`); the
+reader exact-matched `"initializing"` and `continue`d. Dialog froze on the
+attach-return text. **Fix (`c989d54`):** prefix-match + surface the text.
+
+### 2.4 Timer-queue publication race → warmup never started
+Service timer is due-immediately; `service_loop` copies `ServiceContext` by
+value on entry and used `timer_queue` to schedule warmup. The queue was
+stored *after* timer creation, so the copy could see `nullptr` → fallback
+raw thread in mapped memory → Hyperion kills it → no warmup, no emits, no
+deadline error (bare `initializing` forever; screenshot-confirmed).
+**Fix (`152d17b`):** publish queue before creating the service timer; fresh
+`CreateTimerQueue()` fallback instead of raw thread.
+
+### 2.5 Named-pipe deadlock after the hellos (both directions)
+Payload diagnostics log proved: warmup thread entered, first emit never
+completed. Thread sampling: warmup threads frozen in `NtWriteFile`, service
+threads in `NtReadFile`, Exeki readers in `NtReadFile`, Exeki detach writers
+in `NtWriteFile` — while pipe quotas showed ~1MB free. Trigger suspect: the
+redundant second `ConnectNamedPipe`+hello on the already-connected pipe at
+the top of the service loop. **Fix (`ab43f73`):** removed redundant
+reconnect/hello (only reconnect after disconnect); payload pipe switched to
+**overlapped I/O with 1s bounded writes** (drop event on timeout instead of
+wedging the thread); `CreateTimerQueueTimer` race also fixed there.
+
+### 2.6 CI borrow error in async run/stop
+`spawn_blocking` closures moved `Arc` but impls take `&Arc` (E0308).
+**Fix (`4e93927`):** borrow at call sites.
+
+### 2.7 Scan too slow + invisible progress
+Per-candidate `VirtualQuery` (~80k/attempt); heartbeats only *between*
+attempts. One attempt took tens of seconds → looked frozen; thread was
+terminated during attempt 1 in the `4e93927` build (tid gone, no return log).
+**Fix (`48d3524`):** last-region cache in `readable()` (mutex-guarded),
+bulk block snapshots, header prefilter before field reads, progress emits
+at attempt start and *during* the scan, yields in scan loops, ticking
+`Attaching… (Ns)` elapsed counter in the dialog. Live result on
+`2417aac`: heartbeats every ~2s (`attempt 1, 2s…10s`, `ok=1`).
+
+### 2.8 CORE BLOCKER (open): `lua_State` not found on 0.750
+Even with a fast scan, no valid state is located. Evidence from live
+read-only probes (PIDs 8484/11796/5252/9584/2864/13852):
+
+- ScriptContext itself is found reliably (FakeDataModel children, idx ~68).
+- No plaintext `lua_State*` in SC[0..0x10000]; no one-hop hit within 0x800.
+- Heap "candidates" from tt-byte filters were false positives (0x28-byte
+  array elements with sequential counters).
+- Ownership census (whole-VA qword scans): top Shared candidate has
+  ~2–4.7k ExtraSpace references (e.g. `0x1d9067177c0` on PID 13852);
+  Shared objects are stride-0x40 pool objects with `scriptContext` at
+  **+0x28** (verified in memory). ExtraSpace layout verified live:
+  `shared@+0x18` ✓.
+- Thread-family candidates found via ExtraSpace chain have:
+  `tt@+8 == 9`, constant fields at `+0x20` and `+0x70`,
+  **ExtraSpace pointer at +0x68** (not vendored `+0x10`),
+  five heap-pointer fields in `+0x28..+0x58`. None of these is stored in
+  SC[0..0x2000] under tested decrypt ops/keyings, and neither vendored
+  (0.749) nor lfdyn-current layouts pass validation at any shift around
+  them → they are likely a wrapper/pool struct embedding or preceding the
+  real `lua_State`, or 0.750 layout differs from both references.
+
+## 3. Research synthesis (how other executors do it)
+
+Sources: MGEx, SkidBase (`FindLuaStateForInstance`), lfdyn/RobloxExecutor
+(`KiGetLuaState`, `Scheduler::Helpers::ValidState`, `Dependencies/luau`
+`lstate.h`), RbxStu (`GetGlobalState` signature, `PointerOffsetEncryption`),
+cesium/99offsetz/Offsetmanager dumps.
+
+- **Encrypted slot:** newer clients store the `lua_State*` in ScriptContext
+  obfuscated as two 32-bit halves. Standard recovery: scan SC slots
+  `0x0..0x1000`, decrypt with add/sub/xor/reverse-sub keyed by slot address
+  (SkidBase/lfdyn `enc_test`), validate strictly.
+- **Getter alternative:** `ScriptContext::getGlobalState` /
+  `rbxGetLuaState(SC, &identity, &script)` returns main thread directly.
+  RVA changes every version (0.749: `0x1EE7C00` — matches our old profile;
+  other versions `0x41…`–`0x42…`). No public 0.750 dump exists yet.
+  Studio AOB signature does **not** match the client `.text` (0 hits live).
+- **Identity validation (lfdyn `ValidState`):** tt/status fields, stack
+  range `stack ≤ base ≤ top ≤ stack_last` (≤64MB), CI range
+  `base_ci ≤ ci ≤ end_ci` with `(ci-base_ci) % sizeof(CallInfo)==0`,
+  `userdata→shared→scriptContext == SC`, `global→mainthread` first byte
+  `== LUA_TTHREAD`.
+- **Layout drift:** lfdyn current `lua_State` (their “DYN-UPDATED”):
+  `ci@0x08, stack_last@0x10, global@0x18, top@0x20, base@0x28, stack@0x30,
+  finalizers@0x38, stacksize@0x40, size_ci@0x44, openupval@0x48,
+  gclist@0x50, nCcalls@0x58, namecall@0x60, gt@0x68, end_ci@0x70,
+  base_ci@0x78, userdata@0x80`, `sizeof=136`; `global_State.mainthread@0x2E8`,
+  `cb@0x638`, `ptrenckey@0x6B8`. Our vendored 0.749 layout:
+  `userdata@0x10, ci@0x38, stack_last@0x40, global@0x48, stack@0x50,
+  base@0x58, top@0x60, end_ci@0x68, base_ci@0x70, gt@0x78`, `sizeof=0x88`.
+  Live 0.750 candidates match **neither** cleanly (userdata-like field at
+  `+0x68`, tt-like byte at `+8`) — exact 0.750 mapping still to pin down.
+- **Job→SC offset `0x1C0`** corroborated (lfdyn + our 0.749 profile);
+  jobs vector `+0xC8/+0xD0`, entries may be 16-byte.
+
+## 4. Fixes landed (commit map)
+
+| Commit | Change |
+|--------|--------|
+| `6f7f23a` | Async attach/detach + cancellable session; payload warmup off service thread; optimistic detach |
+| `152d17b` | Timer-queue publication race fix |
+| `c989d54` | Reader prefix-match for `initializing: …`; warmup heartbeat; bulk snapshot + header prefilter scan |
+| `3c8b84f` | Payload diagnostics log (`%TEMP%\exeki-payload.log`) — kept for verification, remove after attach works |
+| `ab43f73` | Overlapped pipe I/O w/ bounded writes; remove redundant reconnect; async run/stop |
+| `4e93927` | E0308 borrow fix for run/stop closures |
+| `48d3524` | Region cache in `readable()`; in-scan progress; yields; dialog elapsed timer |
+| `2417aac` | Encrypted-slot decrypt scan v1 (slot/base keying, shared-identity validation) + `job_script_context=448` in 0.750 profile |
+| `022f7df` | Decrypt scan v2: generalized userdata/Shared offsets, alt header (`tt@+8`), wider span (0x2000), more keyings/ops, rejection diagnostic emit |
+
+Build state: CI green on `022f7df` (run 48350486614), artifact
+`exeki-windows-nsis` produced. C++ (CMake/MSVC), Rust (Tauri), frontend
+(`tsc -b && vite build`) all pass in CI.
+
+## 5. What remains (next steps, in order)
+
+1. **Pin the true 0.750 `lua_State` layout + SC slot encryption on a live
+   in-game process:**
+   - Re-run generalized ownership-chain probe (`probe_v9.py` pattern):
+     Shared (top by refcount, `scriptContext@+0x28`) → ExtraSpaces
+     (`shared@+0x18`) → candidate threads at *any* userdata offset;
+     validate with lfdyn `ValidState` criteria adapted per layout.
+   - From a confirmed main thread, deduce slot encryption by comparing
+     stored SC slot halves vs plaintext (solve key/op per half).
+   - Or derive `GetGlobalState` RVA for 0.750 (client-specific pattern /
+     vtable slot trial through the existing VEH-guarded getter in
+     `seh_getter.cpp`, which already passes `(SC, &identity, &script)`).
+2. **Update vendored headers** (`vendor/luau/VM/src/lstate.h` +
+   `lobject.h` GC header + `lua.h` RobloxExtraSpace) to the confirmed
+   0.750 layout, and the hard-coded offsets in `luau_host.cpp`
+   (`looks_like_lua_state`, `configure_extra_space`,
+   `state_belongs_to_sc`) to match. Vendored VM code accesses client
+   `lua_State` fields directly — layout must match the client exactly or
+   `schedule_pump` will corrupt memory.
+3. **Wire discovery order:** profile slot probe → decrypt scan (confirmed
+   op/keying) → guarded getter (if RVA derived) → legacy plain/one-hop
+   scan as last resort.
+4. **Verify live end-to-end:** attach → `ready` → `print("hello")` →
+   user script, via GUI and/or direct injector+pipe test. Watch
+   `%TEMP%\exeki-payload.log` for `emit status ok=1 … scheduling Lua pump`
+   then `ready`.
+5. **Cleanup after verification:** remove/quiet payload diagnostics
+   logging (`3c8b84f`), remove the decrypt-rejection diagnostic emit,
+   re-run CI, final smoke test.
+
+## 6. Operational notes
+
+- No local MSVC/CMake/Rust toolchain on this machine; GitHub Actions is the
+  compile check (~10 min/run). Node is present; frontend also builds in CI.
+- Live probing used read-only `ReadProcessMemory` Python scripts
+  (numpy-accelerated whole-VA qword scans). Thread RIP sampling via
+  `GetThreadContext` (full buffer; Rip at +248, Rsp at +152 on this build).
+- Roblox closes/restarts frequently during testing (PIDs 8484 → 11796 →
+  5252 → 9584 → 2864 → 13852 …); addresses are per-process — always
+  re-derive SC/base per session. Current client stays
+  `version-70bb79661b974de9` (0.750.0.7502041).
+- Unverified 0.750 profile fields intentionally left `0` (never invent
+  RVAs): `nilobject`, `dummynode`, `get_lua_state`, `luau_execute`,
+  `lua_resume`, `load_context_run`, `luaD_rawrunprotected`,
+  `require_bypass`, `to_resume`, `sc_lua_state`. Payload fallbacks cover
+  sentinels locally; execution still needs a validated root state first.
