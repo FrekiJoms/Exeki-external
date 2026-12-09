@@ -226,13 +226,26 @@ bool read_remote(HANDLE process, uint64_t address, void* buffer, size_t size, st
 bool write_remote(HANDLE process, uint64_t address, const void* buffer, size_t size, std::string& error) {
     size_t done = 0;
     const auto* source = static_cast<const uint8_t*>(buffer);
+    int partial_retries = 0;
     while (done < size) {
         SIZE_T written = 0;
-        if (!WriteProcessMemory(process, reinterpret_cast<LPVOID>(address + done), source + done, size - done, &written) || written == 0) {
-            error = last_error("WriteProcessMemory");
-            return false;
+        const BOOL ok = WriteProcessMemory(process, reinterpret_cast<LPVOID>(address + done), source + done, size - done, &written);
+        if (written > 0) {
+            done += written;
+            // ERROR_PARTIAL_COPY (299) with written>0 is progress, not failure:
+            // keep writing the remainder (page-boundary / protection edges).
+            if (ok || GetLastError() == ERROR_PARTIAL_COPY) {
+                if (done < size) continue;
+                return true;
+            }
         }
-        done += written;
+        if (!ok && GetLastError() == ERROR_PARTIAL_COPY && partial_retries < 16) {
+            // No bytes this round but partial-copy semantics: retry remainder.
+            ++partial_retries;
+            continue;
+        }
+        error = last_error("WriteProcessMemory");
+        return false;
     }
     return true;
 }

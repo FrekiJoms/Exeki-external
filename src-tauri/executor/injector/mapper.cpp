@@ -16,10 +16,14 @@ namespace {
 
 constexpr uint32_t kStatusPending = static_cast<uint32_t>(PayloadStatus::Pending);
 constexpr uint32_t kStatusRunning = static_cast<uint32_t>(PayloadStatus::Running);
-constexpr uint32_t kControlSize = 0x1000;
+// Control page must hold the full CONTEXT_ALL blob (1232B header + XSTATE)
+// plus the status dword. Previously 0x1000 with status at +0x6F0 overlapped
+// the tail of an XSTATE-sized context write from +0x80.
+constexpr uint32_t kContextStorageSize = sizeof(CONTEXT) + 4096;
+constexpr uint32_t kControlSize = 0x2000;
 constexpr uint32_t kStackSize = 0x10000;
 constexpr uint32_t kContextOffset = 0x80;
-constexpr uint32_t kStatusOffset = 0x6F0;
+constexpr uint32_t kStatusOffset = kContextOffset + kContextStorageSize + 0x10;
 
 void append_u32(std::vector<uint8_t>& buffer, uint32_t value) {
     for (int index = 0; index < 4; ++index) buffer.push_back(static_cast<uint8_t>((value >> (index * 8)) & 0xFF));
@@ -426,7 +430,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
         // CONTEXT_ALL (incl. XSTATE/XMM/YMM): CONTEXT_FULL alone drops AVX
         // upper state; restoring it with NtContinue could corrupt the victim
         // thread. Capture/restore the full extended context.
-        alignas(16) uint8_t context_storage[sizeof(CONTEXT) + 4096] = {};
+        alignas(16) uint8_t context_storage[kContextStorageSize] = {};
         CONTEXT& context = *reinterpret_cast<CONTEXT*>(context_storage);
         std::memset(&context, 0, sizeof(context));
         context.ContextFlags = CONTEXT_ALL;
@@ -503,7 +507,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
         }
 
         const uint64_t stack_top = (stack.address + kStackSize - 0x20) & ~static_cast<uint64_t>(0xF);
-        alignas(16) uint8_t redirected_storage[sizeof(CONTEXT) + 4096] = {};
+        alignas(16) uint8_t redirected_storage[kContextStorageSize] = {};
         std::memcpy(redirected_storage, context_storage, sizeof(context_storage));
         CONTEXT& redirected = *reinterpret_cast<CONTEXT*>(redirected_storage);
         redirected.Rip = remote_stub;
