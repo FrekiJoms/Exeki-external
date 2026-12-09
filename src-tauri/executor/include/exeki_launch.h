@@ -107,6 +107,14 @@ struct LaunchArgs {
     uint32_t offset_real_datamodel = 0;
     uint32_t offset_dm_children_container = 0; // Instance children container field (e.g. 0x70)
     uint32_t offset_sc_lua_state = 0;           // ScriptContext -> holder/state field if known (0 = scan)
+
+    // Bootstrap fault recorder (written by the VEH in payload/main.cpp at
+    // ExekiStart entry; read back by the injector on crash). All zero = no
+    // fault recorded this run.
+    uint64_t fault_code = 0;       // EXCEPTION_CODE of the first fault
+    uint64_t fault_address = 0;    // absolute faulting RIP (image-relative in injector message via image_base)
+    uint64_t fault_rva = 0;        // fault RIP - preferred image base, when inside mapped image
+    uint64_t fault_stage = 0;      // bootstrap status byte last observed path (diagnostic aid)
 };
 
 static_assert(sizeof(LaunchArgs) % 8 == 0, "LaunchArgs must stay pointer aligned");

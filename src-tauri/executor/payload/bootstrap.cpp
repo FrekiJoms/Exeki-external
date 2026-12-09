@@ -9,6 +9,32 @@
 
 namespace {
 
+// One-shot fault recorder: captures first exception during CRT entry so the
+// injector can report code + faulting RVA instead of a bare exit code.
+struct FaultRecorder {
+    exeki::LaunchArgs* args = nullptr;
+    uintptr_t image_base = 0;
+    volatile bool active = false;
+};
+
+FaultRecorder g_fault;
+
+LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
+    if (!g_fault.active || !info || !info->ExceptionRecord || !info->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_fault.args) {
+        g_fault.args->fault_code = info->ExceptionRecord->ExceptionCode;
+        const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+        g_fault.args->fault_address = rip;
+        g_fault.args->fault_rva = (rip >= g_fault.image_base)
+            ? (rip - g_fault.image_base) : 0;
+        g_fault.args->fault_stage = 19;
+    }
+    g_fault.active = false;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void set_status(exeki::LaunchArgs* args, exeki::PayloadStatus status) {
     if (!args || !args->status) return;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(args->status), static_cast<LONG>(status));
@@ -135,7 +161,14 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     using EntryPoint = BOOL(WINAPI*)(HINSTANCE, DWORD, LPVOID);
     auto entry = reinterpret_cast<EntryPoint>(args->image_entry);
     set_status(args, exeki::PayloadStatus::CrtDone);
-    if (!entry(reinterpret_cast<HINSTANCE>(base), DLL_PROCESS_ATTACH, nullptr)) {
+    g_fault.args = args;
+    g_fault.image_base = base;
+    g_fault.active = true;
+    PVOID fault_handle = AddVectoredExceptionHandler(1, fault_handler);
+    const BOOL entry_ok = entry(reinterpret_cast<HINSTANCE>(base), DLL_PROCESS_ATTACH, nullptr);
+    if (fault_handle) RemoveVectoredExceptionHandler(fault_handle);
+    g_fault.active = false;
+    if (!entry_ok) {
         set_status(args, exeki::PayloadStatus::CrtFailure);
         return;
     }

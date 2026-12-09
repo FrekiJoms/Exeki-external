@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <chrono>
 #include <cstring>
 #include <string_view>
@@ -535,7 +536,16 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                     case 0: stage = "Ok"; break;
                     default: stage = "failure-code"; break;
                 }
-                last_error_text = "Target process exited during bootstrap (stage=" + std::string(stage) + ", status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ").";
+                uint64_t fault_code = 0, fault_rva = 0, fault_addr = 0;
+                // Best-effort: recorder lives in the args block we wrote.
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fault_code, sizeof(fault_code), last_error_text);
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fault_addr, sizeof(fault_addr), last_error_text);
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fault_rva, sizeof(fault_rva), last_error_text);
+                char faultbuf[192]{};
+                std::snprintf(faultbuf, sizeof(faultbuf),
+                              " fault_code=0x%llX fault_addr=0x%llX fault_rva=0x%llX",
+                              (unsigned long long)fault_code, (unsigned long long)fault_addr, (unsigned long long)fault_rva);
+                last_error_text = "Target process exited during bootstrap (stage=" + std::string(stage) + ", status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ")." + faultbuf;
                 error = last_error_text;
                 return false;
             }
