@@ -16,7 +16,7 @@
   "luaD_rawrunprotected": 0,
   "require_bypass": 0,
   "to_resume": 0,
-  "job_script_context": 0,
+  "job_script_context": 448,
   "jobs_begin": 200,
   "jobs_end": 208,
   "fake_datamodel": 162656136,

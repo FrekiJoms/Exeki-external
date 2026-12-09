@@ -549,6 +549,26 @@ bool looks_like_lua_state(lua_State* L) {
     if (gc_threshold == 0 || total_bytes == 0) return false;
     return true;
 }
+// Strong identity check: L->userdata (RobloxExtraSpace) -> +0x18 Shared ->
+// +0x28 ScriptContext must point back at this ScriptContext. Offsets per
+// current executor research (RobloxExtraSpace::shared == 0x18,
+// Shared::scriptContext == 0x28).
+bool state_belongs_to_sc(lua_State* L, uint64_t script_context) {
+    if (!L || !script_context) return false;
+    uint64_t userdata = 0, shared = 0, owner = 0;
+    if (!read_value(reinterpret_cast<uint64_t>(L) + 0x10, userdata) || !userdata) return false;
+    if (!read_value(userdata + 0x18, shared) || !shared) return false;
+    if (!read_value(shared + 0x28, owner)) return false;
+    return owner == script_context;
+}
+
+bool state_is_main_thread(lua_State* L) {
+    uint64_t global = 0, mainthread = 0;
+    if (!read_value(reinterpret_cast<uint64_t>(L) + 0x48, global) || !global) return false;
+    if (!read_value(global + 0x70, mainthread)) return false;
+    return mainthread == reinterpret_cast<uint64_t>(L);
+}
+
 lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off) {
     if (!field_off) return nullptr;
     uint64_t raw = 0;
@@ -586,6 +606,45 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
         if (!read_sc(off, direct) || !direct) continue;
         auto* candidate = reinterpret_cast<lua_State*>(direct);
         if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
+    }
+    // Encrypted-slot scan (how current executors find the state on newer
+    // clients): the lua_State pointer inside ScriptContext is stored
+    // obfuscated as two 32-bit halves keyed by the slot address (or the
+    // ScriptContext base). Plain-pointer scans see only ciphertext and
+    // find nothing — this decrypts each slot with the common ops and
+    // validates the result as a thread of this ScriptContext.
+    {
+        constexpr uint32_t kDecryptSpan = 0x1000;
+        for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
+            if (g_shutdown.load()) return nullptr;
+            if ((off & 0x3FF) == 0 && progress) progress();
+            uint64_t stored = 0;
+            if (!read_sc(off, stored) || !stored) continue;
+            const uint32_t e0 = static_cast<uint32_t>(stored);
+            const uint32_t e1 = static_cast<uint32_t>(stored >> 32);
+            for (int keying = 0; keying < 2; ++keying) {
+                const uint64_t key_addr = keying == 0 ? script_context + off : script_context;
+                const uint32_t ka = static_cast<uint32_t>(key_addr);
+                const uint32_t kb = static_cast<uint32_t>(key_addr >> 32);
+                const uint32_t decoded[4][2] = {
+                    {e0 - ka, e1 - kb},
+                    {ka + e0, kb + e1},
+                    {ka ^ e0, kb ^ e1},
+                    {ka - e0, kb - e1},
+                };
+                for (const auto& halves : decoded) {
+                    const uint64_t plain = (static_cast<uint64_t>(halves[1]) << 32) | halves[0];
+                    if (plain < 0x10000 || plain == script_context + off) continue;
+                    if (!header_is_thread_state(plain)) continue;
+                    auto* candidate = reinterpret_cast<lua_State*>(plain);
+                    const bool belongs = state_belongs_to_sc(candidate, script_context);
+                    if ((looks_like_lua_state(candidate) && (belongs || state_is_main_thread(candidate))) ||
+                        belongs) {
+                        return candidate;
+                    }
+                }
+            }
+        }
     }
     uint32_t holder_index = 0;
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
