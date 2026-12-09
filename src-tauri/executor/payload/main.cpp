@@ -69,6 +69,17 @@ unsigned __stdcall fallback_service_entry(void* parameter) {
     return 0;
 }
 
+// Warmup (up to 60s) runs on its own timer-queue worker so the service loop
+// below is free to read pipe commands — notably detach — the whole time.
+void CALLBACK timer_warmup_entry(PVOID, BOOLEAN) {
+    exeki::HostRunWarmup();
+}
+
+unsigned __stdcall fallback_warmup_entry(void*) {
+    exeki::HostRunWarmup();
+    return 0;
+}
+
 void destroy_service_context(ServiceContext* context) {
     if (!context) return;
     if (context->timer) {
@@ -162,6 +173,7 @@ bool handle_command(const std::shared_ptr<exeki::Pipe>& pipe, const std::string&
     }
 
     if (command == "detach") {
+        exeki::HostShutdown();
         write_event(pipe, "status", "", "detached");
         return true;
     }
@@ -174,11 +186,12 @@ void service_loop(ServiceContext context) {
     const auto pipe = context.pipe;
     const exeki::LaunchArgs& args = context.args;
 
-    // Accept the host connection BEFORE warmup. HostInitialize runs the
-    // 60s locate loop inline; doing it before ConnectNamedPipe deadlocks
-    // progress reporting (the UI waits for hello, the payload waits for
-    // warmup, and emit() inside warmup writes to a pipe with no reader).
-    // Connect first, say hello (initializing), then warm up.
+    // Accept the host connection BEFORE warmup. Warmup runs on a separate
+    // timer-queue worker below; doing it before ConnectNamedPipe would
+    // deadlock progress reporting (the UI waits for hello, the payload
+    // waits for warmup, and emit() inside warmup writes to a pipe with no
+    // reader). Connect first, say hello (initializing), then warm up
+    // while this loop reads commands.
     for (;;) {
         std::string connect_error;
         if (!pipe->connect(connect_error)) {
@@ -190,19 +203,35 @@ void service_loop(ServiceContext context) {
     }
 
     std::string init_error;
-    if (!exeki::HostInitialize(args, pipe,
-                               [pipe](const std::string& kind, const std::string& run_id,
-                                      const std::string& text) {
-                                   if (kind == "status") {
-                                       remember_status(text);
-                                   }
-                                   write_event(pipe, kind, run_id, text);
-                               },
-                               init_error)) {
+    const bool initialized = exeki::HostInitialize(
+        args, pipe,
+        [pipe](const std::string& kind, const std::string& run_id, const std::string& text) {
+            if (kind == "status") {
+                remember_status(text);
+            }
+            write_event(pipe, kind, run_id, text);
+        },
+        init_error);
+    if (!initialized) {
         remember_status("error: " + init_error);
         send_hello(pipe, args);
     } else {
         send_hello(pipe, args);
+        // Schedule warmup on a timer-queue worker (trusted thread start)
+        // and fall through to the read loop immediately, so detach is
+        // honored during the locate loop instead of after it.
+        bool warmup_scheduled = false;
+        if (context.timer_queue) {
+            HANDLE warmup_timer = nullptr;
+            warmup_scheduled = CreateTimerQueueTimer(&warmup_timer, context.timer_queue,
+                                                     timer_warmup_entry, nullptr, 0, 0,
+                                                     WT_EXECUTELONGFUNCTION) != FALSE;
+        }
+        if (!warmup_scheduled) {
+            const uintptr_t fallback =
+                _beginthreadex(nullptr, 0, fallback_warmup_entry, nullptr, 0, nullptr);
+            if (fallback) CloseHandle(reinterpret_cast<HANDLE>(fallback));
+        }
     }
 
     for (;;) {

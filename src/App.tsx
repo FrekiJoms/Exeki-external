@@ -853,6 +853,13 @@ export default function App() {
         await invoke("detach_process").catch(() => undefined);
       }
       const status = await invoke<AttachStatus>("attach_process", { pid: selectedPid });
+      if (status.state === "detached") {
+        // Cancelled via detach while injection was in flight; detach
+        // already reset the local state.
+        setAttaching(false);
+        setAttachStatus(null);
+        return;
+      }
       setAttachStatus(status);
       addOutputLine(
         "system",
@@ -860,6 +867,11 @@ export default function App() {
       );
     } catch (error) {
       const message = errorMessage(error);
+      if (/cancel/i.test(message)) {
+        setAttaching(false);
+        setAttachStatus(null);
+        return;
+      }
       setAttaching(false);
       setAttachError(message);
       lastAttachErrorRef.current = message;
@@ -870,24 +882,27 @@ export default function App() {
 
   const detachFromRoblox = useCallback(async () => {
     if (!desktop) return;
-    try {
-      lastAttachErrorRef.current = "";
-      await invoke("detach_process");
-      setAttachStatus(null);
-      setAttaching(false);
-      setAttachError("");
-      if (activeRunRef.current) {
-        setRunning(false);
-        setRunId(null);
-        activeRunRef.current = null;
-        activeRunMetaRef.current = null;
-        setRunStatus({ label: "Detached", tone: "idle" });
-      }
-      addOutputLine("system", "Detached from Roblox.");
-      notify("Detached from Roblox.", "info");
-    } catch (error) {
-      notify(errorMessage(error), "error");
+    // Clear local attach state first so the UI responds instantly even if
+    // the payload is mid-warmup; the backend detach runs concurrently and
+    // cancels any in-flight attach.
+    lastAttachErrorRef.current = "";
+    setAttachStatus(null);
+    setAttaching(false);
+    setAttachError("");
+    if (activeRunRef.current) {
+      setRunning(false);
+      setRunId(null);
+      activeRunRef.current = null;
+      activeRunMetaRef.current = null;
+      setRunStatus({ label: "Detached", tone: "idle" });
     }
+    addOutputLine("system", "Detached from Roblox.");
+    try {
+      await invoke("detach_process");
+    } catch {
+      // Best effort: the payload may already be gone.
+    }
+    notify("Detached from Roblox.", "info");
   }, [desktop, addOutputLine, notify]);
 
   const runActive = useCallback(async () => {

@@ -5,7 +5,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
 };
 #[cfg(windows)]
@@ -45,6 +48,10 @@ pub struct RemoteSession {
     pub client_version: String,
     pub pipe_name: String,
     pub state: Mutex<String>,
+    /// Set by detach while an attach is still in flight (injector running or
+    /// pipe not yet open). The attach worker polls this and aborts instead of
+    /// resurrecting a session the user already cancelled.
+    pub cancelled: AtomicBool,
     pipe: Mutex<Option<File>>,
 }
 
@@ -93,12 +100,6 @@ fn active_remote(state: &AppState) -> Result<Option<Arc<RemoteSession>>, String>
 
 pub fn has_active_session(state: &AppState) -> bool {
     active_remote(state).ok().flatten().is_some()
-}
-
-fn set_remote(state: &AppState, session: Option<Arc<RemoteSession>>) -> Result<(), String> {
-    let mut guard = state.remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
-    *guard = session;
-    Ok(())
 }
 
 fn client_version_from_path(path: &str) -> String {
@@ -181,6 +182,33 @@ fn status_for(session: &RemoteSession, detail: &str) -> AttachStatus {
         pipe_name: session.pipe_name.clone(),
         state: session.get_state(),
         detail: detail.to_string(),
+    }
+}
+
+fn detached_status_for(session: &RemoteSession, detail: &str) -> AttachStatus {
+    AttachStatus {
+        pid: session.pid,
+        client_version: session.client_version.clone(),
+        pipe_name: session.pipe_name.clone(),
+        state: "detached".into(),
+        detail: detail.to_string(),
+    }
+}
+
+fn cancel_attach(app: &AppHandle, remote: &Arc<Mutex<Option<Arc<RemoteSession>>>>, session: &Arc<RemoteSession>) -> AttachStatus {
+    session.set_state("detached");
+    clear_remote_if_same(remote, session);
+    let status = detached_status_for(session, "Attach cancelled.");
+    emit_status(app, status.clone());
+    status
+}
+
+fn clear_remote_if_same(remote: &Arc<Mutex<Option<Arc<RemoteSession>>>>, session: &Arc<RemoteSession>) {
+    if let Ok(mut guard) = remote.lock() {
+        let is_same = guard.as_ref().map(|s| Arc::ptr_eq(s, session)).unwrap_or(false);
+        if is_same {
+            *guard = None;
+        }
     }
 }
 
@@ -321,6 +349,11 @@ fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>
                     } else {
                         continue;
                     };
+                    // The user detached mid-attach: drop any late warmup
+                    // progress so the UI does not flip back to "attaching".
+                    if session.cancelled.load(Ordering::SeqCst) && state != "detached" {
+                        continue;
+                    }
                     session.set_state(state);
                     emit_status(&app, AttachStatus {
                         pid: session.pid,
@@ -369,13 +402,37 @@ fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>
     });
 }
 
+/// Tauri runs synchronous commands on the main thread, and attach blocks for
+/// seconds (injector process, pipe-appear poll). Running that inline froze
+/// the window for the whole injection and made Detach unreachable. The
+/// blocking work now runs on a spawn_blocking worker; the command itself
+/// returns as soon as the worker finishes, without ever touching the UI
+/// thread. Detach can therefore run concurrently and cancel the attach.
 #[tauri::command(rename_all = "camelCase")]
-pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> Result<AttachStatus, String> {
+pub async fn attach_process(
+    pid: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AttachStatus, String> {
+    let remote = state.remote.clone();
+    tauri::async_runtime::spawn_blocking(move || attach_process_blocking(pid, app, remote))
+        .await
+        .map_err(|e| format!("Attach task failed: {e}"))?
+}
+
+fn attach_process_blocking(
+    pid: u32,
+    app: AppHandle,
+    remote: Arc<Mutex<Option<Arc<RemoteSession>>>>,
+) -> Result<AttachStatus, String> {
     if pid == 0 {
         return Err("Select a Roblox process.".into());
     }
-    if active_remote(state.inner())?.is_some() {
-        return Err("Exeki is already attached. Detach before attaching again.".into());
+    {
+        let guard = remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
+        if guard.is_some() {
+            return Err("Exeki is already attached. Detach before attaching again.".into());
+        }
     }
 
     let processes = list_roblox_processes_impl()?;
@@ -395,6 +452,35 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
     let pipe_short = format!("exeki-{pid}-{stamp}");
     let pipe_full = format!(r"\\.\pipe\{pipe_short}");
 
+    // Register the session BEFORE any blocking work. Detach during injection
+    // or the pipe wait then finds a session to cancel instead of hitting an
+    // empty slot and letting this attach resurrect itself afterwards.
+    let session = Arc::new(RemoteSession {
+        pid,
+        client_version: process.client_version.clone(),
+        pipe_name: pipe_full.clone(),
+        state: Mutex::new("attaching".into()),
+        cancelled: AtomicBool::new(false),
+        pipe: Mutex::new(None),
+    });
+    {
+        let mut guard = remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
+        if guard.is_some() {
+            return Err("Exeki is already attached. Detach before attaching again.".into());
+        }
+        *guard = Some(session.clone());
+    }
+    emit_status(
+        &app,
+        AttachStatus {
+            pid,
+            client_version: process.client_version.clone(),
+            pipe_name: pipe_full.clone(),
+            state: "attaching".into(),
+            detail: format!("Launching injector into Roblox PID {} ({})...", pid, process.client_version),
+        },
+    );
+
     let mut cmd = Command::new(&injector);
     cmd.arg("--pid")
         .arg(pid.to_string())
@@ -411,13 +497,21 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Could not start the injector: {e}"))?;
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(error) => {
+            clear_remote_if_same(&remote, &session);
+            return Err(format!("Could not start the injector: {error}"));
+        }
+    };
+    if session.cancelled.load(Ordering::SeqCst) {
+        return Ok(cancel_attach(&app, &remote, &session));
+    }
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = format!("{} {}", stdout, stderr).trim().to_string();
+        clear_remote_if_same(&remote, &session);
         return Err(format!("Injection failed ({}). {}", output.status, detail));
     }
 
@@ -426,25 +520,30 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         match OpenOptions::new().read(true).write(true).open(&pipe_full) {
             Ok(file) => break file,
             Err(error) => {
+                if session.cancelled.load(Ordering::SeqCst) {
+                    return Ok(cancel_attach(&app, &remote, &session));
+                }
                 if std::time::Instant::now() >= deadline {
+                    clear_remote_if_same(&remote, &session);
                     return Err(format!("Payload pipe did not appear: {error}"));
                 }
                 thread::sleep(std::time::Duration::from_millis(250));
             }
         }
     };
-    let reader_file = file
-        .try_clone()
-        .map_err(|e| format!("Could not clone the payload pipe: {e}"))?;
-
-    let session = Arc::new(RemoteSession {
-        pid,
-        client_version: process.client_version.clone(),
-        pipe_name: pipe_full.clone(),
-        state: Mutex::new("attaching".into()),
-        pipe: Mutex::new(Some(file)),
-    });
-    set_remote(state.inner(), Some(session.clone()))?;
+    if session.cancelled.load(Ordering::SeqCst) {
+        return Ok(cancel_attach(&app, &remote, &session));
+    }
+    let reader_file = match file.try_clone() {
+        Ok(reader_file) => reader_file,
+        Err(error) => {
+            clear_remote_if_same(&remote, &session);
+            return Err(format!("Could not clone the payload pipe: {error}"));
+        }
+    };
+    if let Ok(mut pipe) = session.pipe.lock() {
+        *pipe = Some(file);
+    }
 
     let detail = format!(
         "Internal mode: payload mapped into Roblox PID {} ({}). Waiting for the Luau pump to become ready...",
@@ -458,12 +557,16 @@ pub fn attach_process(pid: u32, app: AppHandle, state: State<'_, AppState>) -> R
         detail: detail.clone(),
     };
     emit_status(&app, status.clone());
-    spawn_pipe_reader(app.clone(), state.remote.clone(), session, reader_file);
+    spawn_pipe_reader(app.clone(), remote.clone(), session, reader_file);
     Ok(status)
 }
 
+/// Detach must stay instant even mid-attach: flag cancellation, clear the
+/// session and tell the UI immediately, then notify the payload from a
+/// blocking worker (its pipe write must never stall the UI thread while the
+/// payload is still warming up).
 #[tauri::command(rename_all = "camelCase")]
-pub fn detach_process(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn detach_process(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let session = {
         let mut guard = state.remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
         guard.take()
@@ -472,18 +575,19 @@ pub fn detach_process(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
         return Ok(());
     };
 
-    let _ = session.send_json("{\"command\":\"detach\"}");
+    session.cancelled.store(true, Ordering::SeqCst);
     session.set_state("detached");
-    if let Ok(mut pipe) = session.pipe.lock() {
-        *pipe = None;
-    }
+    emit_status(
+        &app,
+        detached_status_for(
+            &session,
+            "Detached from Roblox. The in-game payload remains mapped until Roblox exits; scripts it scheduled may still be running (cooperative stop only).",
+        ),
+    );
 
-    emit_status(&app, AttachStatus {
-        pid: session.pid,
-        client_version: session.client_version.clone(),
-        pipe_name: session.pipe_name.clone(),
-        state: "detached".into(),
-        detail: "Detached from Roblox. The in-game payload remains mapped until Roblox exits; scripts it scheduled may still be running (cooperative stop only).".into(),
+    let notify_session = session.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = notify_session.send_json("{\"command\":\"detach\"}");
     });
     Ok(())
 }

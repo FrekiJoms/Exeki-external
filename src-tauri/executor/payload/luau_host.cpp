@@ -495,7 +495,7 @@ bool looks_like_lua_state(lua_State* L) {
     }
     uint64_t mainthread = 0;
     if (!read_value(global + 0x70, mainthread)) return false;
-    if (mainthread != base) return false;
+    if (!mainthread || !readable(mainthread, 8)) return false;
     if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
     uint64_t gc_threshold = 0, total_bytes = 0;
     if (!read_value(global + 0x00, gc_threshold)) return false;
@@ -520,16 +520,19 @@ lua_State* scan_for_lua_state(uint64_t script_context) {
     // Bounded and read-only; avoids calling an unverified getter.
     constexpr uint32_t kScanSpan = 0x2000;
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+        if (g_shutdown.load()) return nullptr;
         uint64_t direct = 0;
         if (!read_value(script_context + off, direct) || !direct) continue;
         auto* candidate = reinterpret_cast<lua_State*>(direct);
         if (looks_like_lua_state(candidate)) return candidate;
     }
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+        if (g_shutdown.load()) return nullptr;
         uint64_t holder = 0;
         if (!read_value(script_context + off, holder) || !holder || holder == script_context) continue;
         if (!readable(holder, 8)) continue;
         for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
+            if (g_shutdown.load()) return nullptr;
             uint64_t direct = 0;
             if (!read_value(holder + inner, direct) || !direct) continue;
             auto* candidate = reinterpret_cast<lua_State*>(direct);
@@ -1030,11 +1033,18 @@ void warmup_loop() {
     const clock::time_point deadline = clock::now() + std::chrono::seconds(60);
 
     bool announced_waiting = false;
+    bool announced_found = false;
     while (!g_shutdown.load()) {
         const uint64_t script_context = find_script_context();
         if (script_context) {
+            if (!announced_found) {
+                announced_found = true;
+                emit("status", "", "initializing: found ScriptContext, locating Lua state...");
+            }
             lua_State* state = find_lua_state(script_context);
             if (state) {
+                emit("status", "", "initializing: scheduling Lua pump...");
+
                 g_root = state;
                 std::string error;
                 if (schedule_pump(state, error)) {
@@ -1099,12 +1109,17 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     g_ready.store(false);
     g_shutdown.store(false);
 
-    // Run warmup inline: HostInitialize is called from the timer-queue worker
-    // (trusted TppWorkerThread), so spawning another std::thread here would
-    // reintroduce the untrusted-start problem. Blocks until ready/timeout.
+    // Warmup is scheduled by the caller on a separate timer-queue worker
+    // (see HostRunWarmup). Running it inline here blocked the pipe service
+    // loop for up to 60s, so a detach click during attach was never read
+    // and the host appeared frozen mid-attach.
     g_warmup_started = true;
-    warmup_loop();
     return true;
+}
+
+void HostRunWarmup() {
+    if (g_shutdown.load()) return;
+    warmup_loop();
 }
 
 void HostShutdown() {
