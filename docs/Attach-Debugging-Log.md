@@ -195,3 +195,40 @@ Build state: CI green on `022f7df` (run 48350486614), artifact
   `lua_resume`, `load_context_run`, `luaD_rawrunprotected`,
   `require_bypass`, `to_resume`, `sc_lua_state`. Payload fallbacks cover
   sentinels locally; execution still needs a validated root state first.
+
+## 7. Latest live-probe findings (2026-12-10, PID 13852 in-game + PID 10776 menu)
+
+- **Thread termination during scan:** warmup threads vanish mid-attempt
+  (no return log, thread absent from process, service thread unaffected).
+  Consistent with external termination of threads executing mapped payload
+  code continuously. Previous builds survived longer when blocked in
+  syscalls. Mitigation direction: O(1) deterministic lookup (no brute scan).
+- **Decrypted-slot probes (SC[0..0x2000], ops add/sub/xor × keyings
+  slot/base/off/zero, per-half + full-width):** multiple header-passing
+  candidates, **none** pass identity validation under vendored or lfdyn
+  layouts. Slot encryption on 0.750 is not the simple slot-address scheme
+  (or the true slot is beyond 0x2000 / inside a wrapper object).
+- **Ownership-chain census:** Shared pool objects are stride-0x40 with
+  `scriptContext` at **+0x28** (verified in memory); ExtraSpace
+  `shared@+0x18` verified. Top-Shared ExtraSpace families reference
+  thread-like objects with ExtraSpace pointer at **+0x68**, a constant
+  field at `+0x20`, another constant at `+0x70`, and `tt`-like byte at
+  `+8` — matching neither vendored 0.749 layout (`userdata@0x10,
+  global@0x48, tt@+1`) nor lfdyn current layout (`userdata@0x80,
+  global@0x18, tt@+0`, `mainthread@global+0x2E8`) at any shift tested.
+  These may be wrapper/pool structs embedding the real state elsewhere.
+- **Getter route:** `GetGlobalState` RVA for 0.749 is `0x1EE7C00`
+  (matches our old profile). Studio AOB signature gives 0 hits in the
+  client `.text`. No public 0.750 dump found (checked Offsetmanager,
+  cesium, 99offsetz). Our VEH-guarded getter (`seh_getter.cpp`) already
+  passes `(SC, &identity, &script)` correctly if an RVA is derived.
+- **Next live session checklist:** (1) join a game (not menu);
+  (2) re-run generalized chain probe collecting *all* `ud@+0x68`-family
+  candidates and test lfdyn `ValidState` criteria at every shift;
+  (3) find SC slot whose stored halves decrypt to the confirmed main
+  thread (solve op/key from known plaintext pair);
+  (4) update vendored `lstate.h`/`lobject.h` + `luau_host.cpp` offsets to
+  the confirmed layout; (5) rebuild, attach, verify `ready` +
+  `print("hello")` via GUI or direct injector+pipe test.
+- Roblox was relaunched headlessly for probing (PID 10776, home screen)
+  and left running; Exeki was not running at time of writing.
