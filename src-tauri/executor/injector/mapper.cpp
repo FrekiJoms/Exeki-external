@@ -201,8 +201,12 @@ DWORD section_protection_wx(uint32_t characteristics) {
     // Uninitialized data (.bss) must be writable regardless of the READ flag:
     // payload/startup code writes zero-fill storage on first touch.
     const bool uninitialized = (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
+    // Writable sections must stay writable even when the linker also marks
+    // them executable (MSVC emits .data with MEM_WRITE|MEM_READ, and some
+    // toolchains add EXECUTE). Mapping RW+X data as PAGE_EXECUTE_READ makes
+    // CRT static initialization fault on the first global write.
+    if (write || uninitialized) return execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
     if (execute) return read ? PAGE_EXECUTE_READ : PAGE_EXECUTE;
-    if (write || uninitialized) return PAGE_READWRITE;
     if (read) return PAGE_READONLY;
     return PAGE_READONLY;
 }
@@ -419,15 +423,19 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
             continue;
         }
 
-        CONTEXT context{};
-        context.ContextFlags = CONTEXT_FULL;
+        // CONTEXT_ALL (incl. XSTATE/XMM/YMM): CONTEXT_FULL alone drops AVX
+        // upper state; restoring it with NtContinue could corrupt the victim
+        // thread. Capture/restore the full extended context.
+        alignas(16) uint8_t context_storage[sizeof(CONTEXT) + 4096] = {};
+        CONTEXT& context = *reinterpret_cast<CONTEXT*>(context_storage);
+        std::memset(&context, 0, sizeof(context));
+        context.ContextFlags = CONTEXT_ALL;
         if (!GetThreadContext(thread, &context)) {
             last_error_text = last_error("GetThreadContext");
             ResumeThread(thread);
             resume_others();
             continue;
         }
-        const CONTEXT saved = context;
 
         RemoteAllocation control;
         control.process = process;
@@ -458,7 +466,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
         const uint64_t remote_status = control.address + kStatusOffset;
         const uint64_t remote_stub = stub_page.address;
 
-        if (!write_remote(process, remote_context, &saved, sizeof(saved), last_error_text)) {
+        if (!write_remote(process, remote_context, context_storage, sizeof(context_storage), last_error_text)) {
             ResumeThread(thread);
             resume_others();
             continue;
@@ -495,7 +503,9 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
         }
 
         const uint64_t stack_top = (stack.address + kStackSize - 0x20) & ~static_cast<uint64_t>(0xF);
-        CONTEXT redirected = saved;
+        alignas(16) uint8_t redirected_storage[sizeof(CONTEXT) + 4096] = {};
+        std::memcpy(redirected_storage, context_storage, sizeof(context_storage));
+        CONTEXT& redirected = *reinterpret_cast<CONTEXT*>(redirected_storage);
         redirected.Rip = remote_stub;
         redirected.Rsp = stack_top;
         if (!SetThreadContext(thread, &redirected)) {
@@ -552,7 +562,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
             }
             if (GetTickCount64() >= deadline) {
                 SuspendThread(thread);
-                SetThreadContext(thread, &saved);
+                SetThreadContext(thread, reinterpret_cast<CONTEXT*>(context_storage));
                 ResumeThread(thread);
                 resume_others();
                 last_error_text = "Timed out while waiting for the payload bootstrap (status=" + std::to_string(observed) + ").";
@@ -630,6 +640,47 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
     std::string optional_error;
     uint64_t rtl_delete = remote_proc_address(process, modules, "ntdll.dll", "RtlDeleteFunctionTable", optional_error);
 
+    // Resolve ntdll!LdrpHandleTlsData by pattern (not exported). Pattern from
+    // TheCruZ/Simple-Manual-Map-Injector: "44 8D ? 09 [5-24] B2 01 48 8B ? 30 E8"
+    // in ntdll .text, then walk back over 0xCC padding to the function start.
+    // Verified locally: exactly one hit on this machine's ntdll.
+    uint64_t ldrp_handle_tls_data = 0;
+    {
+        HMODULE local_ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (local_ntdll) {
+            const uint8_t* base_ptr = reinterpret_cast<const uint8_t*>(local_ntdll);
+            // Scan first 4 MiB of ntdll .text region heuristically (module size unknown locally; bounded).
+            const size_t scan_size = 0x400000;
+            size_t read_len = 0;
+            // Read via ReadProcessMemory on self handle for safety.
+            std::vector<uint8_t> buf(scan_size);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), base_ptr, buf.data(), scan_size, &got)) {
+                read_len = got;
+                for (size_t i = 0; i + 16 < read_len; ++i) {
+                    if (buf[i] != 0x44 || buf[i+1] != 0x8D || buf[i+3] != 0x09) continue;
+                    for (size_t gap = 5; gap < 25; ++gap) {
+                        size_t p = i + 4 + gap;
+                        if (p + 4 >= read_len) break;
+                        if (buf[p] == 0x48 && buf[p+1] == 0x8B && buf[p+3] == 0x30 && buf[p+4] == 0xE8) {
+                            size_t pad = i;
+                            while (pad > 0 && buf[pad-1] == 0xCC) --pad;
+                            size_t func = pad;
+                            while (func < read_len && buf[func] == 0xCC) ++func;
+                            const uint64_t local_func = reinterpret_cast<uint64_t>(base_ptr) + func;
+                            const RemoteModule* remote_ntdll = find_module(modules, "ntdll.dll");
+                            if (remote_ntdll) {
+                                ldrp_handle_tls_data = remote_ntdll->base + (local_func - reinterpret_cast<uint64_t>(base_ptr));
+                            }
+                            break;
+                        }
+                    }
+                    if (ldrp_handle_tls_data) break;
+                }
+            }
+        }
+    }
+
     uint64_t fn_tls_alloc = remote_proc_address(process, modules, "kernel32.dll", "TlsAlloc", error);
     if (!fn_tls_alloc) return false;
     uint64_t fn_tls_set_value = remote_proc_address(process, modules, "kernel32.dll", "TlsSetValue", error);
@@ -690,6 +741,7 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
     args.nt_continue = nt_continue;
     args.rtl_add_function_table = rtl_add;
     args.rtl_delete_function_table = rtl_delete;
+    args.ldrp_handle_tls_data = ldrp_handle_tls_data;
     args.security_cookie_addr = image.security_cookie_rva ? image_base + image.security_cookie_rva : 0;
     // Reseed a still-default security cookie before bootstrap: with the
     // loader bypassed, nobody initializes __security_cookie, and /GS code

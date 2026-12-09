@@ -190,10 +190,10 @@ uint32_t section_protection(uint32_t characteristics) {
     const bool execute = (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
     const bool read = (characteristics & IMAGE_SCN_MEM_READ) != 0;
     const bool write = (characteristics & IMAGE_SCN_MEM_WRITE) != 0;
-    if (execute && write) return PAGE_EXECUTE_READWRITE;
+    const bool uninitialized = (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
+    if (write || uninitialized) return execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
     if (execute && read) return PAGE_EXECUTE_READ;
     if (execute) return PAGE_EXECUTE;
-    if (write) return PAGE_READWRITE;
     if (read) return PAGE_READONLY;
     return PAGE_READONLY;
 }

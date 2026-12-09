@@ -111,6 +111,7 @@ struct LaunchArgs {
     // Bootstrap fault recorder (written by the VEH in payload/main.cpp at
     // ExekiStart entry; read back by the injector on crash). All zero = no
     // fault recorded this run.
+    uint64_t ldrp_handle_tls_data = 0; // ntdll!LdrpHandleTlsData in target (0 = unresolved, manual TLS only)
     uint64_t fault_code = 0;       // EXCEPTION_CODE of the first fault
     uint64_t fault_address = 0;    // absolute faulting RIP (image-relative in injector message via image_base)
     uint64_t fault_rva = 0;        // fault RIP - preferred image base, when inside mapped image

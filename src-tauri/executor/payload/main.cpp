@@ -242,18 +242,7 @@ extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* arg
             return static_cast<int>(exeki::PayloadStatus::PipeFailure);
         }
 
-        // Register .pdata here (after CRT init, before any thread spawn):
-        // calling RtlAddFunctionTable on the hijacked bootstrap thread can
-        // deadlock on the loader lock. ExekiStart runs on that same hijacked
-        // thread but after _DllMainCRTStartup returned, so the loader lock is
-        // no longer held by us.
-        if (args->pdata_rva && args->pdata_size && args->rtl_add_function_table) {
-            using AddFunctionTable = BOOLEAN(NTAPI*)(PRUNTIME_FUNCTION, DWORD, ULONG_PTR);
-            auto add = reinterpret_cast<AddFunctionTable>(args->rtl_add_function_table);
-            add(reinterpret_cast<PRUNTIME_FUNCTION>(args->image_base + args->pdata_rva),
-                args->pdata_size / sizeof(RUNTIME_FUNCTION),
-                static_cast<ULONG_PTR>(args->image_base));
-        }
+        // .pdata already registered in bootstrap before CRT entry (single owner).
 
         auto* context = new ServiceContext();
         context->pipe = pipe;

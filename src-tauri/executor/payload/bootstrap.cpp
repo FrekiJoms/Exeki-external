@@ -70,7 +70,27 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     // none of that, so do it explicitly before the CRT touches errno or any
     // other thread-local state.
     // ------------------------------------------------------------------
-    if (args->tls_index_rva) {
+    // Loader-TLS (preferred): register with ntdll so EVERY thread gets a TLS
+    // block, not just this hijacked one. Mirrors Simple-Manual-Map-Injector:
+    // fake LDR_DATA_TABLE_ENTRY with DllBase at +0x30, SizeOfImage at +0x40.
+    // Falls back to manual per-thread provisioning below when unresolved.
+    bool loader_tls_done = false;
+    if (args->tls_index_rva && args->ldrp_handle_tls_data) {
+        using FnHandleTls = void(__fastcall*)(void*, uint32_t);
+        auto handle_tls = reinterpret_cast<FnHandleTls>(args->ldrp_handle_tls_data);
+        alignas(16) uint8_t fake_entry[0x200] = {};
+        *reinterpret_cast<uintptr_t*>(fake_entry + 0x30) = base;              // DllBase
+        *reinterpret_cast<uint32_t*>(fake_entry + 0x40) =
+            static_cast<uint32_t>(args->image_size);                          // SizeOfImage
+        handle_tls(fake_entry, 1);
+        loader_tls_done = true;
+        // ntdll wrote the allocated index into *(_tls_index) via AddressOfIndex.
+        if (*reinterpret_cast<DWORD*>(base + args->tls_index_rva) == 0xFFFFFFFFu) {
+            loader_tls_done = false; // registration failed; use manual path
+        }
+    }
+
+    if (args->tls_index_rva && !loader_tls_done) {
         using FnTlsAlloc = DWORD(WINAPI*)();
         using FnTlsSetValue = BOOL(WINAPI*)(DWORD, LPVOID);
         using FnVirtualAlloc = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
@@ -108,13 +128,15 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
             return;
         }
 
-        if (args->tls_callbacks_rva) {
-            auto** callbacks = *reinterpret_cast<PIMAGE_TLS_CALLBACK**>(base + args->tls_callbacks_rva);
-            if (callbacks) {
-                for (size_t index_callback = 0; callbacks[index_callback]; ++index_callback) {
-                    set_status(args, static_cast<exeki::PayloadStatus>(15));
-                    callbacks[index_callback](reinterpret_cast<PVOID>(base), DLL_PROCESS_ATTACH, nullptr);
-                }
+    }
+
+    // Fire TLS callbacks regardless of which TLS path provisioned blocks.
+    if (args->tls_callbacks_rva) {
+        auto** callbacks = *reinterpret_cast<PIMAGE_TLS_CALLBACK**>(base + args->tls_callbacks_rva);
+        if (callbacks) {
+            for (size_t index_callback = 0; callbacks[index_callback]; ++index_callback) {
+                set_status(args, static_cast<exeki::PayloadStatus>(15));
+                callbacks[index_callback](reinterpret_cast<PVOID>(base), DLL_PROCESS_ATTACH, nullptr);
             }
         }
     }
