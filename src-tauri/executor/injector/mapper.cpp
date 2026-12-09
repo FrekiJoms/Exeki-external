@@ -533,6 +533,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                     case 17: stage = "CrtPreCookie"; break;
                     case 18: stage = "CookieUninitialized"; break;
                     case 19: stage = "CrtEntryCall"; break;
+                    case 20: stage = "BootstrapEntryAlive"; break;
                     case 0: stage = "Ok"; break;
                     default: stage = "failure-code"; break;
                 }

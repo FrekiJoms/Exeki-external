@@ -61,6 +61,7 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
         set_status(args, exeki::PayloadStatus::TlsFailure);
         return;
     }
+    set_status(args, static_cast<exeki::PayloadStatus>(20)); // BootstrapEntryAlive
     set_status(args, exeki::PayloadStatus::BootstrapEntered);
 
     // ------------------------------------------------------------------
