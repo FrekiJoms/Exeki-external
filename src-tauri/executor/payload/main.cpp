@@ -221,9 +221,16 @@ void service_loop(ServiceContext context) {
         // and fall through to the read loop immediately, so detach is
         // honored during the locate loop instead of after it.
         bool warmup_scheduled = false;
-        if (context.timer_queue) {
+        HANDLE warmup_queue = context.timer_queue;
+        if (!warmup_queue) {
+            // Context copy raced the queue publication (or the _beginthreadex
+            // service fallback is in use). A fresh queue is leaked for the
+            // process lifetime, like the service context itself.
+            warmup_queue = CreateTimerQueue();
+        }
+        if (warmup_queue) {
             HANDLE warmup_timer = nullptr;
-            warmup_scheduled = CreateTimerQueueTimer(&warmup_timer, context.timer_queue,
+            warmup_scheduled = CreateTimerQueueTimer(&warmup_timer, warmup_queue,
                                                      timer_warmup_entry, nullptr, 0, 0,
                                                      WT_EXECUTELONGFUNCTION) != FALSE;
         }
@@ -279,12 +286,20 @@ extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* arg
 
         HANDLE queue = CreateTimerQueue();
         if (queue) {
+            // Publish the queue BEFORE creating the (due-immediately) service
+            // timer: service_loop copies the context by value on entry and
+            // uses timer_queue to schedule warmup. Storing it afterwards
+            // raced the callback — the copy could see nullptr, warmup fell
+            // back to a raw thread start in mapped memory, Hyperion killed
+            // it, and attach sat at bare "initializing" forever with the
+            // warmup loop (and its deadline error) never running.
+            context->timer_queue = queue;
             HANDLE timer = nullptr;
             if (CreateTimerQueueTimer(&timer, queue, timer_service_entry, context, 0, 0, WT_EXECUTELONGFUNCTION)) {
-                context->timer_queue = queue;
                 context->timer = timer;
                 return 0;
             }
+            context->timer_queue = nullptr;
             DeleteTimerQueueEx(queue, INVALID_HANDLE_VALUE);
         }
 
