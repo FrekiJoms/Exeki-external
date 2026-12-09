@@ -33,6 +33,29 @@ std::string current_status() {
     return g_last_status;
 }
 
+// Temporary attach diagnostics: appends milestone lines to
+// %TEMP%\exeki-payload.log so a stuck attach can be traced stage by stage
+// (ExekiStart -> service thread -> connect/hello -> warmup scheduling ->
+// timer entry -> emits) without a debugger attached to Roblox.
+std::mutex g_log_mutex;
+
+void payload_log(const std::string& message) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, path);
+    if (!len || len >= MAX_PATH) return;
+    std::wstring full(path, len);
+    full += L"exeki-payload.log";
+    HANDLE file = CreateFileW(full.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const std::string line = "[" + std::to_string(GetTickCount64()) + " tid=" +
+                             std::to_string(GetCurrentThreadId()) + "] " + message + "\r\n";
+    DWORD written = 0;
+    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
 bool write_event(const std::shared_ptr<exeki::Pipe>& pipe, const std::string& kind, const std::string& run_id,
                  const std::string& text) {
     if (!pipe) return false;
@@ -61,22 +84,30 @@ void service_loop(ServiceContext context);
 // mapped memory is terminated by the LdrInitializeThunk instrumentation
 // callback, so the pipe service must not use std::thread.
 void CALLBACK timer_service_entry(PVOID parameter, BOOLEAN) {
+    payload_log("timer_service_entry entered");
     service_loop(*static_cast<ServiceContext*>(parameter));
+    payload_log("timer_service_entry returned");
 }
 
 unsigned __stdcall fallback_service_entry(void* parameter) {
+    payload_log("fallback_service_entry entered");
     service_loop(*static_cast<ServiceContext*>(parameter));
+    payload_log("fallback_service_entry returned");
     return 0;
 }
 
 // Warmup (up to 60s) runs on its own timer-queue worker so the service loop
 // below is free to read pipe commands — notably detach — the whole time.
 void CALLBACK timer_warmup_entry(PVOID, BOOLEAN) {
+    payload_log("timer_warmup_entry entered");
     exeki::HostRunWarmup();
+    payload_log("timer_warmup_entry returned");
 }
 
 unsigned __stdcall fallback_warmup_entry(void*) {
+    payload_log("fallback_warmup_entry entered");
     exeki::HostRunWarmup();
+    payload_log("fallback_warmup_entry returned");
     return 0;
 }
 
@@ -185,6 +216,8 @@ bool handle_command(const std::shared_ptr<exeki::Pipe>& pipe, const std::string&
 void service_loop(ServiceContext context) {
     const auto pipe = context.pipe;
     const exeki::LaunchArgs& args = context.args;
+    payload_log("service_loop entered, timer_queue=" +
+                std::to_string(reinterpret_cast<uintptr_t>(context.timer_queue)));
 
     // Accept the host connection BEFORE warmup. Warmup runs on a separate
     // timer-queue worker below; doing it before ConnectNamedPipe would
@@ -198,7 +231,9 @@ void service_loop(ServiceContext context) {
             Sleep(250);
             continue;
         }
+        payload_log("pipe connected");
         send_hello(pipe, args);
+        payload_log("hello sent");
         break;
     }
 
@@ -208,10 +243,15 @@ void service_loop(ServiceContext context) {
         [pipe](const std::string& kind, const std::string& run_id, const std::string& text) {
             if (kind == "status") {
                 remember_status(text);
+                const bool ok = write_event(pipe, kind, run_id, text);
+                payload_log(std::string("emit status ok=") + (ok ? "1" : "0") + ": " + text.substr(0, 120));
+                return;
             }
             write_event(pipe, kind, run_id, text);
         },
         init_error);
+    payload_log(std::string("HostInitialize -> ") + (initialized ? "ok" : "FAIL: ") +
+                (initialized ? std::string() : init_error));
     if (!initialized) {
         remember_status("error: " + init_error);
         send_hello(pipe, args);
@@ -234,9 +274,13 @@ void service_loop(ServiceContext context) {
                                                      timer_warmup_entry, nullptr, 0, 0,
                                                      WT_EXECUTELONGFUNCTION) != FALSE;
         }
+        payload_log(std::string("warmup timer scheduled=") + (warmup_scheduled ? "1" : "0") +
+                    " queue=" + std::to_string(reinterpret_cast<uintptr_t>(warmup_queue)) +
+                    " gle=" + std::to_string(GetLastError()));
         if (!warmup_scheduled) {
             const uintptr_t fallback =
                 _beginthreadex(nullptr, 0, fallback_warmup_entry, nullptr, 0, nullptr);
+            payload_log(std::string("warmup fallback thread=") + std::to_string(fallback));
             if (fallback) CloseHandle(reinterpret_cast<HANDLE>(fallback));
         }
     }
@@ -253,6 +297,7 @@ void service_loop(ServiceContext context) {
             std::string read_error;
             const int result = pipe->read_line(line, kMaxFrame, read_error);
             if (result <= 0) break;
+            payload_log("command received: " + line.substr(0, 80));
             if (handle_command(pipe, line)) break;
         }
         pipe->disconnect();
@@ -271,12 +316,15 @@ extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* arg
         pipe_name = L"\\\\.\\pipe\\exeki-" + std::to_wstring(args->target_pid);
     }
 
+    payload_log("ExekiStart pid=" + std::to_string(args->target_pid));
     try {
         auto pipe = std::make_shared<exeki::Pipe>();
         std::string error;
         if (!pipe->create(pipe_name, error)) {
+            payload_log("pipe create FAILED: " + error);
             return static_cast<int>(exeki::PayloadStatus::PipeFailure);
         }
+        payload_log("pipe created");
 
         // .pdata already registered in bootstrap before CRT entry (single owner).
 
@@ -297,13 +345,16 @@ extern "C" __declspec(dllexport) int __stdcall ExekiStart(exeki::LaunchArgs* arg
             HANDLE timer = nullptr;
             if (CreateTimerQueueTimer(&timer, queue, timer_service_entry, context, 0, 0, WT_EXECUTELONGFUNCTION)) {
                 context->timer = timer;
+                payload_log("service timer created");
                 return 0;
             }
+            payload_log("service timer FAILED gle=" + std::to_string(GetLastError()));
             context->timer_queue = nullptr;
             DeleteTimerQueueEx(queue, INVALID_HANDLE_VALUE);
         }
 
         const uintptr_t fallback = _beginthreadex(nullptr, 0, fallback_service_entry, context, 0, nullptr);
+        payload_log("service fallback thread=" + std::to_string(fallback));
         if (!fallback) {
             delete context;
             return static_cast<int>(exeki::PayloadStatus::ThreadFailure);
