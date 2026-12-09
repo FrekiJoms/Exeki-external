@@ -174,6 +174,21 @@ void service_loop(ServiceContext context) {
     const auto pipe = context.pipe;
     const exeki::LaunchArgs& args = context.args;
 
+    // Accept the host connection BEFORE warmup. HostInitialize runs the
+    // 60s locate loop inline; doing it before ConnectNamedPipe deadlocks
+    // progress reporting (the UI waits for hello, the payload waits for
+    // warmup, and emit() inside warmup writes to a pipe with no reader).
+    // Connect first, say hello (initializing), then warm up.
+    for (;;) {
+        std::string connect_error;
+        if (!pipe->connect(connect_error)) {
+            Sleep(250);
+            continue;
+        }
+        send_hello(pipe, args);
+        break;
+    }
+
     std::string init_error;
     if (!exeki::HostInitialize(args, pipe,
                                [pipe](const std::string& kind, const std::string& run_id,
@@ -185,6 +200,9 @@ void service_loop(ServiceContext context) {
                                },
                                init_error)) {
         remember_status("error: " + init_error);
+        send_hello(pipe, args);
+    } else {
+        send_hello(pipe, args);
     }
 
     for (;;) {

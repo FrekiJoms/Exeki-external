@@ -1029,6 +1029,7 @@ void warmup_loop() {
     using clock = std::chrono::steady_clock;
     const clock::time_point deadline = clock::now() + std::chrono::seconds(60);
 
+    bool announced_waiting = false;
     while (!g_shutdown.load()) {
         const uint64_t script_context = find_script_context();
         if (script_context) {
@@ -1047,6 +1048,10 @@ void warmup_loop() {
             }
         }
 
+        if (!announced_waiting) {
+            announced_waiting = true;
+            emit("status", "", "initializing: waiting for ScriptContext/Lua state (join a game if needed)...");
+        }
         const clock::time_point now = clock::now();
         if (now >= deadline) {
             emit("status", "",
