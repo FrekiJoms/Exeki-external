@@ -108,6 +108,14 @@ bool read_value(uint64_t address, T& value) {
     return true;
 }
 
+// Bulk snapshot: readable() guarantees [address, address+size) lies inside
+// one committed region, so one memcpy replaces a VirtualQuery per qword.
+bool read_block(uint64_t address, void* dst, size_t size) {
+    if (!readable(address, size)) return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(address), size);
+    return true;
+}
+
 void emit(const std::string& kind, const std::string& run_id, const std::string& text) {
     const HostEmitter emitter = g_emitter;
     if (!emitter) return;
@@ -472,10 +480,23 @@ std::string instance_class_name(uint64_t instance) {
     return name;
 }
 
+// Cheap header gate: type tag at +1 and status at +3 must match a thread
+// before any field reads. Most heap pointers fail here in a single read
+// instead of after ~11 field reads in looks_like_lua_state.
+bool header_is_thread_state(uint64_t candidate) {
+    uint32_t header = 0;
+    if (!read_value(candidate, header)) return false;
+    const uint32_t tt = (header >> 8) & 0xFF;
+    const uint32_t status = (header >> 24) & 0xFF;
+    return tt == static_cast<uint32_t>(LUA_TTHREAD) &&
+           (status == static_cast<uint32_t>(LUA_OK) || status == static_cast<uint32_t>(LUA_YIELD));
+}
+
 bool looks_like_lua_state(lua_State* L) {
     if (!L || !readable(reinterpret_cast<uint64_t>(L), sizeof(lua_State))) return false;
     const uint64_t base = reinterpret_cast<uint64_t>(L);
     if (!readable(base, 0x88)) return false;
+    if (!header_is_thread_state(base)) return false;
     uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
     uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
     if (!read_value(base + 0x48, global)) return false;
@@ -488,11 +509,6 @@ bool looks_like_lua_state(lua_State* L) {
     if (!read_value(base + 0x78, gt)) return false;
     if (!read_value(base + 0x10, userdata)) return false;
     if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
-    if (static_cast<int>(reinterpret_cast<const uint8_t*>(L)[1]) != LUA_TTHREAD) return false;
-    {
-        const uint8_t st = reinterpret_cast<const uint8_t*>(L)[3];
-        if (st != LUA_OK && st != LUA_YIELD) return false;
-    }
     uint64_t mainthread = 0;
     if (!read_value(global + 0x70, mainthread)) return false;
     if (!mainthread || !readable(mainthread, 8)) return false;
@@ -518,25 +534,51 @@ lua_State* scan_for_lua_state(uint64_t script_context) {
     }
     // One-level scan: state reachable from ScriptContext fields or one hop.
     // Bounded and read-only; avoids calling an unverified getter.
+    // Work from bulk snapshots where possible: the previous per-qword
+    // read_value loop issued a VirtualQuery for every field of every
+    // candidate (hundreds of thousands per scan), so a single failed scan
+    // took seconds and warmup burned its whole 60s deadline producing no
+    // visible progress. Falls back to per-field reads when a block crosses
+    // a region boundary.
     constexpr uint32_t kScanSpan = 0x2000;
+    alignas(8) uint64_t sc_block[kScanSpan / sizeof(uint64_t)]{};
+    const bool sc_bulk = read_block(script_context, sc_block, sizeof(sc_block));
+    auto read_sc = [&](uint32_t off, uint64_t& value) -> bool {
+        if (sc_bulk) {
+            value = sc_block[off / sizeof(uint64_t)];
+            return true;
+        }
+        return read_value(script_context + off, value);
+    };
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (g_shutdown.load()) return nullptr;
         uint64_t direct = 0;
-        if (!read_value(script_context + off, direct) || !direct) continue;
+        if (!read_sc(off, direct) || !direct) continue;
         auto* candidate = reinterpret_cast<lua_State*>(direct);
-        if (looks_like_lua_state(candidate)) return candidate;
+        if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
     }
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (g_shutdown.load()) return nullptr;
         uint64_t holder = 0;
-        if (!read_value(script_context + off, holder) || !holder || holder == script_context) continue;
+        if (!read_sc(off, holder) || !holder || holder == script_context) continue;
+        alignas(8) uint64_t holder_block[0x800 / sizeof(uint64_t)]{};
+        if (read_block(holder, holder_block, sizeof(holder_block))) {
+            for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
+                if (g_shutdown.load()) return nullptr;
+                const uint64_t direct = holder_block[inner / sizeof(uint64_t)];
+                if (!direct) continue;
+                auto* candidate = reinterpret_cast<lua_State*>(direct);
+                if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
+            }
+            continue;
+        }
         if (!readable(holder, 8)) continue;
         for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
             if (g_shutdown.load()) return nullptr;
             uint64_t direct = 0;
             if (!read_value(holder + inner, direct) || !direct) continue;
             auto* candidate = reinterpret_cast<lua_State*>(direct);
-            if (looks_like_lua_state(candidate)) return candidate;
+            if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
         }
     }
     return nullptr;
@@ -1032,15 +1074,14 @@ void warmup_loop() {
     using clock = std::chrono::steady_clock;
     const clock::time_point deadline = clock::now() + std::chrono::seconds(60);
 
-    bool announced_waiting = false;
-    bool announced_found = false;
+    const clock::time_point started_at = clock::now();
+    clock::time_point last_heartbeat = started_at;
+    int attempt = 0;
+    emit("status", "", "initializing: locating ScriptContext/Lua state...");
     while (!g_shutdown.load()) {
+        ++attempt;
         const uint64_t script_context = find_script_context();
         if (script_context) {
-            if (!announced_found) {
-                announced_found = true;
-                emit("status", "", "initializing: found ScriptContext, locating Lua state...");
-            }
             lua_State* state = find_lua_state(script_context);
             if (state) {
                 emit("status", "", "initializing: scheduling Lua pump...");
@@ -1058,11 +1099,20 @@ void warmup_loop() {
             }
         }
 
-        if (!announced_waiting) {
-            announced_waiting = true;
-            emit("status", "", "initializing: waiting for ScriptContext/Lua state (join a game if needed)...");
-        }
         const clock::time_point now = clock::now();
+        // Heartbeat at least every 2s: a failed scan iteration can take
+        // seconds, and with status emits throttled to once the dialog sat
+        // on a static message for the full deadline, looking frozen.
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_heartbeat).count() >= 2) {
+            last_heartbeat = now;
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::seconds>(now - started_at).count();
+            emit("status", "",
+                 std::string("initializing: ") +
+                     (script_context ? "found ScriptContext, locating Lua state"
+                                     : "waiting for ScriptContext (join a game if needed)") +
+                     " (attempt " + std::to_string(attempt) + ", " + std::to_string(elapsed) + "s)...");
+        }
         if (now >= deadline) {
             emit("status", "",
                  "error: could not locate the Roblox Lua state. Join a game and attach again.");

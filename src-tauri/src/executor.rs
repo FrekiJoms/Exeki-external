@@ -338,8 +338,14 @@ fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>
                     }
                     let (state, detail) = if status == "ready" {
                         ("ready", if text.is_empty() { "Payload ready.".to_string() } else { text })
-                    } else if status == "initializing" || status == "attaching" {
-                        ("attaching", if text.is_empty() { "Payload initializing...".to_string() } else { text })
+                    } else if status.starts_with("initializing") || status.starts_with("attaching") {
+                        // Payload status events carry the stage text in the
+                        // status field itself ("initializing: locating Lua
+                        // state..."), not just the bare "initializing" token
+                        // used by hello. Prefix-match and surface the text,
+                        // otherwise every warmup update was dropped here and
+                        // the dialog looked frozen for the whole 60s scan.
+                        ("attaching", if text.is_empty() { status.clone() } else { text })
                     } else if status == "detached" {
                         ("detached", if text.is_empty() { "Detached.".to_string() } else { text })
                     } else if status.starts_with("error") {
