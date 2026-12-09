@@ -555,11 +555,31 @@ bool looks_like_lua_state(lua_State* L) {
 // Shared::scriptContext == 0x28).
 bool state_belongs_to_sc(lua_State* L, uint64_t script_context) {
     if (!L || !script_context) return false;
-    uint64_t userdata = 0, shared = 0, owner = 0;
-    if (!read_value(reinterpret_cast<uint64_t>(L) + 0x10, userdata) || !userdata) return false;
-    if (!read_value(userdata + 0x18, shared) || !shared) return false;
-    if (!read_value(shared + 0x28, owner)) return false;
-    return owner == script_context;
+    const uint64_t base = reinterpret_cast<uint64_t>(L);
+    // userdata offset and Shared::scriptContext offset vary by client
+    // version across public dumps (0x10/0x78 userdata; 0x28/0x10 shared
+    // scriptContext). Try the documented variants; the chain must end
+    // exactly at this ScriptContext, so false positives are negligible.
+    const uint32_t userdata_offsets[] = {0x10, 0x78, 0x48, 0x28};
+    const uint32_t shared_sc_offsets[] = {0x28, 0x10, 0x18, 0x20, 0x30};
+    for (const uint32_t uoff : userdata_offsets) {
+        uint64_t userdata = 0, shared = 0;
+        if (!read_value(base + uoff, userdata) || !userdata) continue;
+        if (!read_value(userdata + 0x18, shared) || !shared) continue;
+        for (const uint32_t soff : shared_sc_offsets) {
+            uint64_t owner = 0;
+            if (read_value(shared + soff, owner) && owner == script_context) return true;
+        }
+    }
+    return false;
+}
+
+// Standard-Luau header variant (tt at +8 instead of the vendored +1), in
+// case a client update restructured lua_State's GC header.
+bool header_is_thread_state_alt(uint64_t candidate) {
+    uint16_t tt = 0;
+    if (!read_value(candidate + 8, tt)) return false;
+    return tt == static_cast<uint16_t>(LUA_TTHREAD);
 }
 
 bool state_is_main_thread(lua_State* L) {
@@ -614,7 +634,8 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
     // find nothing — this decrypts each slot with the common ops and
     // validates the result as a thread of this ScriptContext.
     {
-        constexpr uint32_t kDecryptSpan = 0x1000;
+        constexpr uint32_t kDecryptSpan = 0x2000;
+        bool reported_rejection = false;
         for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
             if (g_shutdown.load()) return nullptr;
             if ((off & 0x3FF) == 0 && progress) progress();
@@ -622,25 +643,39 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             if (!read_sc(off, stored) || !stored) continue;
             const uint32_t e0 = static_cast<uint32_t>(stored);
             const uint32_t e1 = static_cast<uint32_t>(stored >> 32);
-            for (int keying = 0; keying < 2; ++keying) {
-                const uint64_t key_addr = keying == 0 ? script_context + off : script_context;
+            const uint64_t keyings[3] = {script_context + off, script_context, off};
+            for (int keying = 0; keying < 3; ++keying) {
+                const uint64_t key_addr = keyings[keying];
                 const uint32_t ka = static_cast<uint32_t>(key_addr);
                 const uint32_t kb = static_cast<uint32_t>(key_addr >> 32);
-                const uint32_t decoded[4][2] = {
-                    {e0 - ka, e1 - kb},
-                    {ka + e0, kb + e1},
-                    {ka ^ e0, kb ^ e1},
-                    {ka - e0, kb - e1},
-                };
-                for (const auto& halves : decoded) {
-                    const uint64_t plain = (static_cast<uint64_t>(halves[1]) << 32) | halves[0];
+                uint64_t plains[8];
+                plains[0] = (static_cast<uint64_t>(e1 - kb) << 32) | (e0 - ka);
+                plains[1] = (static_cast<uint64_t>(kb + e1) << 32) | (ka + e0);
+                plains[2] = (static_cast<uint64_t>(kb ^ e1) << 32) | (ka ^ e0);
+                plains[3] = (static_cast<uint64_t>(kb - e1) << 32) | (ka - e0);
+                plains[4] = stored - key_addr;
+                plains[5] = stored + key_addr;
+                plains[6] = stored ^ key_addr;
+                plains[7] = key_addr - stored;
+                if (keying > 0) {
+                    // Full-width variants only for slot keying (index 0);
+                    // per-half ops already cover the other keyings.
+                    for (int i = 4; i < 8; ++i) plains[i] = 0;
+                }
+                for (const uint64_t plain : plains) {
                     if (plain < 0x10000 || plain == script_context + off) continue;
-                    if (!header_is_thread_state(plain)) continue;
+                    if (!header_is_thread_state(plain) && !header_is_thread_state_alt(plain)) continue;
                     auto* candidate = reinterpret_cast<lua_State*>(plain);
                     const bool belongs = state_belongs_to_sc(candidate, script_context);
                     if ((looks_like_lua_state(candidate) && (belongs || state_is_main_thread(candidate))) ||
                         belongs) {
                         return candidate;
+                    }
+                    if (!reported_rejection) {
+                        reported_rejection = true;
+                        emit("status", "",
+                             std::string("initializing: decrypt candidate rejected at slot +") +
+                                 std::to_string(off));
                     }
                 }
             }
