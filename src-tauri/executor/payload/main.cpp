@@ -285,13 +285,22 @@ void service_loop(ServiceContext context) {
         }
     }
 
+    // The pipe is already connected (and hello already sent) at this point.
+    // Do NOT ConnectNamedPipe again here: the redundant connect+hello on an
+    // already-connected pipe is suspected of wedging pipe state (observed:
+    // after it, writes in both directions blocked in NtWriteFile while the
+    // opposite ends sat in NtReadFile). Only reconnect after a disconnect.
+    bool connected = true;
     for (;;) {
-        std::string connect_error;
-        if (!pipe->connect(connect_error)) {
-            Sleep(250);
-            continue;
+        if (!connected) {
+            std::string connect_error;
+            if (!pipe->connect(connect_error)) {
+                Sleep(250);
+                continue;
+            }
+            send_hello(pipe, args);
+            connected = true;
         }
-        send_hello(pipe, args);
         for (;;) {
             std::string line;
             std::string read_error;
@@ -301,6 +310,7 @@ void service_loop(ServiceContext context) {
             if (handle_command(pipe, line)) break;
         }
         pipe->disconnect();
+        connected = false;
     }
 }
 

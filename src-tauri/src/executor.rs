@@ -606,11 +606,15 @@ pub fn executor_status(state: State<'_, AppState>) -> Result<Option<AttachStatus
     Ok(Some(status_for(&session, "Payload attach session active.")))
 }
 
-pub fn run_remote_script_impl(source: String, _app: AppHandle, state: &AppState) -> Result<String, String> {
+pub fn run_remote_script_impl(source: String, _app: AppHandle, remote: &Arc<Mutex<Option<Arc<RemoteSession>>>>) -> Result<String, String> {
     if source.len() > 1024 * 1024 {
         return Err("Script exceeds the 1 MB source limit.".into());
     }
-    let session = active_remote(state)?.ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
+    let session = {
+        let guard = remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
+        guard.clone()
+    }
+    .ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
     let session_state = session.get_state();
     if session_state != "ready" {
         return Err(format!("Executor is not ready ({session_state}). Join a Roblox game and wait for the payload bridge to finish attaching."));
@@ -646,8 +650,12 @@ pub fn run_remote_script_impl(source: String, _app: AppHandle, state: &AppState)
     Ok(run_id)
 }
 
-pub fn stop_remote_run_impl(run_id: String, state: &AppState) -> Result<(), String> {
-    let session = active_remote(state)?.ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
+pub fn stop_remote_run_impl(run_id: String, remote: &Arc<Mutex<Option<Arc<RemoteSession>>>>) -> Result<(), String> {
+    let session = {
+        let guard = remote.lock().map_err(|_| "Executor state is unavailable.".to_string())?;
+        guard.clone()
+    }
+    .ok_or_else(|| "Exeki is not attached to a Roblox client.".to_string())?;
     let command = format!("{{\"command\":\"cancel\",\"run_id\":\"{}\"}}", run_id);
     session.send_json(&command)
 }
