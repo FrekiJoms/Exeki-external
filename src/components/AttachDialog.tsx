@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Cpu, Loader2, RefreshCw, ShieldAlert, Unplug } from "lucide-react";
 import { Modal } from "./Modal";
 import { prettyPath } from "../lib/format";
@@ -42,6 +43,18 @@ export function AttachDialog({
     status?.state === "attaching" ||
     status?.state === "attached" ||
     status?.state === "initializing";
+  // Ticking elapsed counter while attaching: payload heartbeats may be
+  // sparse (long scans), and without a locally ticking indicator a stall
+  // is indistinguishable from progress in this dialog.
+  const [attachSeconds, setAttachSeconds] = useState(0);
+  useEffect(() => {
+    if (!inProgress) {
+      setAttachSeconds(0);
+      return;
+    }
+    const id = window.setInterval(() => setAttachSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [inProgress]);
   const failed = !ready && !inProgress && (status?.state === "error" || Boolean(attachError));
   const hasSession = Boolean(status) || inProgress;
   const canAttach = desktop && Boolean(selectedPid) && !inProgress && !ready;
@@ -118,7 +131,7 @@ export function AttachDialog({
         <div className="status-banner status-info" role="status">
           <Loader2 size={15} className="spin" aria-hidden="true" />
           <div>
-            <strong>Attaching…</strong>
+            <strong>Attaching… ({attachSeconds}s)</strong>
             <span>{status?.detail || "Connecting to selected client…"}</span>
           </div>
         </div>

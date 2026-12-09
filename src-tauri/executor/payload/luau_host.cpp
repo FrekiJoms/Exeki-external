@@ -89,16 +89,46 @@ std::mutex g_state_mutex;
 std::deque<std::shared_ptr<RunState>> g_queue;
 std::unordered_map<std::string, std::shared_ptr<RunState>> g_runs;
 
+// Last-region cache for readable(): the discovery scan issues tens of
+// thousands of tiny reads clustered in a few heap regions, and a
+// VirtualQuery syscall per read (amplified by Hyperion instrumentation)
+// made one scan attempt take tens of seconds — long enough for the warmup
+// thread to be terminated mid-scan. Regions are uniform in
+// State/Protect by definition, so caching the last region is sound for
+// clustered accesses; the mutex only guards the cache slots.
+std::mutex g_readable_mutex;
+uint64_t g_cached_region_base = 0;
+uint64_t g_cached_region_end = 0;
+DWORD g_cached_protect = 0;
+DWORD g_cached_state = 0;
+bool g_cached_region_valid = false;
+
 bool readable(uint64_t address, size_t size) {
     if (!address || size == 0) return false;
     if (address > UINTPTR_MAX - size) return false;
+    const uint64_t end = address + size;
+    {
+        std::lock_guard<std::mutex> lock(g_readable_mutex);
+        if (g_cached_region_valid && address >= g_cached_region_base && end <= g_cached_region_end) {
+            return g_cached_state == MEM_COMMIT &&
+                   !(g_cached_protect & (PAGE_NOACCESS | PAGE_GUARD));
+        }
+    }
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info))) return false;
-    if (info.State != MEM_COMMIT) return false;
-    if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
     const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress);
     const uint64_t region_end = start + info.RegionSize;
-    return address + size <= region_end;
+    const bool ok = info.State == MEM_COMMIT &&
+                    !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && end <= region_end;
+    {
+        std::lock_guard<std::mutex> lock(g_readable_mutex);
+        g_cached_region_base = start;
+        g_cached_region_end = region_end;
+        g_cached_protect = info.Protect;
+        g_cached_state = info.State;
+        g_cached_region_valid = true;
+    }
+    return ok;
 }
 
 template <typename T>
@@ -527,7 +557,7 @@ lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off) {
     return looks_like_lua_state(candidate) ? candidate : nullptr;
 }
 
-lua_State* scan_for_lua_state(uint64_t script_context) {
+lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void()>& progress) {
     if (!script_context) return nullptr;
     if (g_config.sc_lua_state) {
         if (lua_State* s = probe_state_pointer_slot(script_context, g_config.sc_lua_state)) return s;
@@ -557,8 +587,13 @@ lua_State* scan_for_lua_state(uint64_t script_context) {
         auto* candidate = reinterpret_cast<lua_State*>(direct);
         if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
     }
+    uint32_t holder_index = 0;
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (g_shutdown.load()) return nullptr;
+        if ((++holder_index & 63) == 0) {
+            std::this_thread::yield();
+            if (progress) progress();
+        }
         uint64_t holder = 0;
         if (!read_sc(off, holder) || !holder || holder == script_context) continue;
         alignas(8) uint64_t holder_block[0x800 / sizeof(uint64_t)]{};
@@ -658,12 +693,12 @@ uint64_t find_script_context() {
     // Fallback that survives scheduler/job layout changes across updates.
     return find_script_context_via_fake_datamodel();
 }
-lua_State* find_lua_state(uint64_t script_context) {
+lua_State* find_lua_state(uint64_t script_context, const std::function<void()>& progress) {
     if (!script_context) return nullptr;
 
     // 1) Read-only scan first (no client call). Rejects false positives via
     //    strict lua_State + global->mainthread identity validation.
-    if (lua_State* scanned = scan_for_lua_state(script_context)) return scanned;
+    if (lua_State* scanned = scan_for_lua_state(script_context, progress)) return scanned;
 
     // 2) Client getter, guarded. Only attempted when the profile supplies a
     //    nonzero RVA; SEH contains faults from stale RVAs.
@@ -1078,11 +1113,25 @@ void warmup_loop() {
     clock::time_point last_heartbeat = started_at;
     int attempt = 0;
     emit("status", "", "initializing: locating ScriptContext/Lua state...");
+    // Progress callback invoked from inside the scan (and at attempt start)
+    // so the dialog keeps updating during a long scan instead of sitting on
+    // the initial message until the attempt finishes — or the thread dies.
+    auto report_progress = [&]() {
+        const clock::time_point now = clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_heartbeat).count() < 2) return;
+        last_heartbeat = now;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(now - started_at).count();
+        emit("status", "",
+             std::string("initializing: found ScriptContext, locating Lua state (attempt ") +
+                 std::to_string(attempt) + ", " + std::to_string(elapsed) + "s)...");
+    };
     while (!g_shutdown.load()) {
         ++attempt;
         const uint64_t script_context = find_script_context();
         if (script_context) {
-            lua_State* state = find_lua_state(script_context);
+            report_progress();
+            lua_State* state = find_lua_state(script_context, report_progress);
             if (state) {
                 emit("status", "", "initializing: scheduling Lua pump...");
 
