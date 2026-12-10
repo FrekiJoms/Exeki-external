@@ -432,3 +432,38 @@ Full census on PID 9656 (in-game; 26715 SC refs, 2454 MB heap scanned):
   (auto-top-Shared + inline dumps) is ready for the next stable
   in-game session to confirm the −8 shift via the mainthread backlink
   (`global@0x70 -> mainthread@+0x3E8 == candidate` expected).
+
+## 8.7 Census completed (PID 23260): holder walk + CrtInit fault logging
+
+Full census on PID 23260 (in-game): top Shared `0x24906ae7e40` (2233
+refs). Thread dumps (286 header-passing candidates, pool stride 0x90)
+confirm the E-family shape: header qword `0x90000000xxxx0909`
+(`tt@+0/+9`, status@+3 == 0), const-per-VM fields at +0x08/+0x18/+0x68
+(E-coords), ExtraSpace stored at **+0x60**, packed small ints at +0x78.
+No const field backlinks to either holder thread within 0x10000 bytes
+(both are likely coroutines; main thread not among holder refs yet),
+and no field decodes to an equal pointer under VMValue xor/sub/add
+except the plain consts. Known-plaintext slot solve against the two
+holder thread addresses over `SC[0..0x2000]` (all ops/keyings):
+**0 hits** — threads are not stored in SC slots in any tested scheme.
+
+**Breakthrough path:** `SC+0x768`/`+0x770` holder (0x80-stride
+elements) stores thread pointers **plaintext at element +0x00/+0x40**.
+Payload discovery now walks the holder first (`holder_thread_ok`:
+`ExtraSpace@+0x60 -> +0x18 Shared -> +0x28 == SC`), then plain/decrypt.
+`layout_0750_ok` global backlink now tries fields {0x70, 0x68, 0x18,
+0x08}. Holder-thread hits still trip the pump-safety gate with the
+layout diagnostic (vendored headers predate 0.750) — by design.
+
+**Bootstrap CrtInit crash (PID 1908, first attach on the new build):**
+target exited `0xC0000005` during CRT entry (`status=9` at the time =
+entry call in progress), no payload-log lines (died before
+`ExekiStart`), no WER event (Hyperion suppresses). The VEH fault
+recorder wrote into the args block, which dies with the process — the
+injector read back zeros. Fixes: recorder now also appends
+`%TEMP%\exeki-fault.log` (pid/tid/code/rip/rva/rsp/status, kernel32
+IO under nested `__try`); status sequencing corrected (`CrtDone` only
+after the entry call succeeds, so a crash reports `CrtEntryCall`);
+mapper polls fault fields during the bootstrap wait and caches them
+before exit. Next repro attach on PID churn will capture the exact
+fault RVA in `exeki-fault.log` (or the injector message).

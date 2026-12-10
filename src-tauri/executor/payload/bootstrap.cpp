@@ -19,19 +19,97 @@ struct FaultRecorder {
 
 FaultRecorder g_fault;
 
+void append_hex(char*& out, uint64_t value) {
+    char rev[16];
+    int count = 0;
+    if (value == 0) {
+        *out++ = '0';
+        return;
+    }
+    while (value) {
+        rev[count++] = "0123456789abcdef"[value & 0xF];
+        value >>= 4;
+    }
+    while (count) *out++ = rev[--count];
+}
+
+void append_dec(char*& out, uint64_t value) {
+    char rev[20];
+    int count = 0;
+    if (value == 0) {
+        *out++ = '0';
+        return;
+    }
+    while (value) {
+        rev[count++] = static_cast<char>('0' + (value % 10));
+        value /= 10;
+    }
+    while (count) *out++ = rev[--count];
+}
+
+void append_str(char*& out, const char* text) {
+    while (*text) *out++ = *text++;
+}
+
 LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
     if (!g_fault.active || !info || !info->ExceptionRecord || !info->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    const uint64_t code = info->ExceptionRecord->ExceptionCode;
+    const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+    const uintptr_t rsp = static_cast<uintptr_t>(info->ContextRecord->Rsp);
+    const uintptr_t rva = (rip >= g_fault.image_base) ? (rip - g_fault.image_base) : 0;
     if (g_fault.args) {
-        g_fault.args->fault_code = info->ExceptionRecord->ExceptionCode;
-        const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+        g_fault.args->fault_code = code;
         g_fault.args->fault_address = rip;
-        g_fault.args->fault_rva = (rip >= g_fault.image_base)
-            ? (rip - g_fault.image_base) : 0;
+        g_fault.args->fault_rva = rva;
         g_fault.args->fault_stage = 19;
     }
     g_fault.active = false;
+    // Durable record: the args block dies with the process (injector reads
+    // zeros post-exit), so also append to %TEMP%\exeki-fault.log. Kernel32
+    // file IO needs no CRT; TLS is already provisioned at this stage.
+    __try {
+        char path[280] = {};
+        char* cursor = path;
+        const DWORD copied = GetEnvironmentVariableA("TEMP", path, 240);
+        if (copied == 0 || copied >= 240) {
+            cursor = path;
+            append_str(cursor, "C:\\Windows\\Temp");
+        } else {
+            cursor = path + copied;
+        }
+        append_str(cursor, "\\exeki-fault.log");
+        *cursor = '\0';
+        HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            char line[448] = {};
+            char* out = line;
+            append_str(out, "pid=");
+            append_dec(out, GetCurrentProcessId());
+            append_str(out, " tid=");
+            append_dec(out, GetCurrentThreadId());
+            append_str(out, " code=0x");
+            append_hex(out, code);
+            append_str(out, " rip=0x");
+            append_hex(out, rip);
+            append_str(out, " rva=0x");
+            append_hex(out, rva);
+            append_str(out, " rsp=0x");
+            append_hex(out, rsp);
+            append_str(out, " status=");
+            append_dec(out, (g_fault.args && g_fault.args->status)
+                                ? *reinterpret_cast<volatile uint32_t*>(g_fault.args->status)
+                                : 0);
+            append_str(out, "\r\n");
+            *out = '\0';
+            DWORD written = 0;
+            WriteFile(file, line, static_cast<DWORD>(out - line), &written, nullptr);
+            CloseHandle(file);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -183,7 +261,6 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     }
     using EntryPoint = BOOL(WINAPI*)(HINSTANCE, DWORD, LPVOID);
     auto entry = reinterpret_cast<EntryPoint>(args->image_entry);
-    set_status(args, exeki::PayloadStatus::CrtDone);
     g_fault.args = args;
     g_fault.image_base = base;
     g_fault.active = true;
@@ -195,6 +272,7 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
         set_status(args, exeki::PayloadStatus::CrtFailure);
         return;
     }
+    set_status(args, exeki::PayloadStatus::CrtDone);
 
     if (!args->start) {
         set_status(args, exeki::PayloadStatus::MissingStart);

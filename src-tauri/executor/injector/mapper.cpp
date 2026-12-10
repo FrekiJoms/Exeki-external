@@ -520,11 +520,20 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
         }
         ResumeThread(thread);
 
+        uint64_t cached_fault_code = 0, cached_fault_addr = 0, cached_fault_rva = 0;
         const auto deadline = GetTickCount64() + 2500;
         uint32_t observed = pending;
         for (;;) {
             if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(remote_status), &observed, sizeof(observed), nullptr)) {
                 observed = pending;
+            }
+            {
+                // Cache fault fields while the target is still alive; after
+                // an exit-crash the args block is unreadable (all zeros).
+                uint64_t fc = 0, fa = 0, fr = 0;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fc, sizeof(fc), last_error_text) && fc) cached_fault_code = fc;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fa, sizeof(fa), last_error_text) && fa) cached_fault_addr = fa;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fr, sizeof(fr), last_error_text) && fr) cached_fault_rva = fr;
             }
             const bool progress = (observed == kStatusPending || observed == kStatusRunning || (observed >= 7 && observed <= 64));
             if (!progress) break;
@@ -551,15 +560,19 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                     case 0: stage = "Ok"; break;
                     default: stage = "failure-code"; break;
                 }
-                uint64_t fault_code = 0, fault_rva = 0, fault_addr = 0;
-                // Best-effort: recorder lives in the args block we wrote.
+                uint64_t fault_code = cached_fault_code, fault_rva = cached_fault_rva, fault_addr = cached_fault_addr;
+                // Best-effort final read (process may already be gone; the
+                // payload also appends to %TEMP%\exeki-fault.log).
                 (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fault_code, sizeof(fault_code), last_error_text);
                 (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fault_addr, sizeof(fault_addr), last_error_text);
                 (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fault_rva, sizeof(fault_rva), last_error_text);
-                char faultbuf[192]{};
+                char faultbuf[256]{};
                 std::snprintf(faultbuf, sizeof(faultbuf),
                               " fault_code=0x%llX fault_addr=0x%llX fault_rva=0x%llX",
                               (unsigned long long)fault_code, (unsigned long long)fault_addr, (unsigned long long)fault_rva);
+                if (!fault_code && !fault_rva) {
+                    std::strncat_s(faultbuf, " fault_log=%TEMP%\\exeki-fault.log", _TRUNCATE);
+                }
                 last_error_text = "Target process exited during bootstrap (stage=" + std::string(stage) + ", status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ")." + faultbuf;
                 error = last_error_text;
                 return false;

@@ -680,8 +680,17 @@ bool lfdyn_layout_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t sc
 bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t script_context) {
     if (size < 0x80 || !header_ok_snapshot(buf, size)) return false;
     uint64_t global = 0;
-    if (!snapshot_qword(buf, size, 0x70, global)) return false;
-    if (!plausible_state_ptr(global)) return false;
+    {
+        // Global-candidate fields: 0x70 (T-coords / Vexor), 0x68 (E-coords).
+        // Census const fields are at +0x08/+0x18/+0x68 (E-coords); the
+        // backlink loop below tries all of them.
+        const uint32_t goffs_try[2] = {0x70, 0x68};
+        for (const uint32_t goff : goffs_try) {
+            uint64_t gv = 0;
+            if (snapshot_qword(buf, size, goff, gv) && plausible_state_ptr(gv)) { global = gv; break; }
+        }
+    }
+    if (!global) return false;
     // Vexor lists ci@0x78, but census samples (PID 9656) show +0x78 is a
     // packed-small-int field (const 0 in thread candidates), so do not
     // anchor on it: accept any CallInfo bracket (base_ci <= ci <= end_ci,
@@ -724,14 +733,55 @@ bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t scr
                 }
     if (!stack_ok) return false;
     uint32_t mt_off = 0;
-    if (!find_mainthread_slot(global, base, mt_off)) return false;
+    uint32_t global_off = 0;
+    bool backlink_ok = false;
+    {
+        const uint32_t goffs_try[4] = {0x70, 0x68, 0x18, 0x08};
+        for (const uint32_t goff : goffs_try) {
+            uint64_t gv = 0;
+            if (!snapshot_qword(buf, size, goff, gv) || !plausible_state_ptr(gv)) continue;
+            uint32_t off = 0;
+            if (find_mainthread_slot(gv, base, off)) {
+                backlink_ok = true;
+                mt_off = off;
+                global_off = goff;
+                break;
+            }
+        }
+    }
+    if (!backlink_ok) return false;
     uint32_t uoff = 0, soff = 0;
     if (!belongs_from_snapshot(buf, size, script_context, &uoff, &soff)) return false;
-    g_found_layout_diag = "0.750 layout: global@0x70 mainthread@global+" + hex_off(mt_off) +
+    g_found_layout_diag = "0.750 layout: global@" + hex_off(global_off) + " mainthread@global+" + hex_off(mt_off) +
                           " userdata@" + hex_off(uoff) + " shared.ScriptContext@" + hex_off(soff) +
                           " stack@" + hex_off(quad[0]) + " base@" + hex_off(quad[1]) +
                           " top@" + hex_off(quad[2]) + " stack_last@" + hex_off(quad[3]) +
                           " base_ci@" + hex_off(ci_base_off) + " end_ci@" + hex_off(ci_end_off);
+    return true;
+}
+
+// Holder-thread acceptance (0.750 census, PID 23260): threads reachable
+// from the SC+0x768 holder store their ExtraSpace at +0x60 with the E-base
+// header (tt@+0 == LUA_TTHREAD, status@+3 <= LUA_BREAK). The ownership
+// chain ExtraSpace(+0x60) -> +0x18 Shared -> +0x28 == this ScriptContext
+// is specific enough on its own; no mainthread backlink is required here
+// (holder threads may be coroutines — the warmup pump gate reports the
+// layout diagnostic instead of scheduling on a mismatched layout).
+bool holder_thread_ok(const uint8_t* buf, size_t size, uint64_t script_context) {
+    if (size < 0x88) return false;
+    if (!(buf[0] == LUA_TTHREAD && buf[3] <= LUA_BREAK) && !header_ok_snapshot(buf, size)) return false;
+    uint64_t userdata = 0;
+    if (!snapshot_qword(buf, size, 0x60, userdata) || !plausible_state_ptr(userdata)) return false;
+    uint64_t shared = 0;
+    if (!read_value(userdata + 0x18, shared) || !plausible_state_ptr(shared)) return false;
+    uint64_t owner = 0;
+    if (!read_value(shared + 0x28, owner) || owner != script_context) return false;
+    uint64_t f08 = 0, f18 = 0, f68 = 0;
+    snapshot_qword(buf, size, 0x08, f08);
+    snapshot_qword(buf, size, 0x18, f18);
+    snapshot_qword(buf, size, 0x68, f68);
+    g_found_layout_diag = "0.750 holder thread: header tt@+0 status@+3 ExtraSpace@+0x60 shared@+0x18 ScriptContext@+0x28 const@+0x08=" +
+                          hex_off(f08) + " @+0x18=" + hex_off(f18) + " @+0x68=" + hex_off(f68);
     return true;
 }
 
@@ -790,6 +840,40 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
         }
         return nullptr;
     };
+    // Holder walk (0.750, census PID 23260): SC+0x768 (and +0x770, same
+    // object) reference a holder whose 0x80-stride elements store thread
+    // pointers at +0x00/+0x40 in plaintext. This is the only SC-reachable
+    // path that validated live: slot decrypts over SC[0..0x2000] found
+    // nothing by known-plaintext solve against the holder threads.
+    {
+        uint64_t holder = 0;
+        if (read_sc(0x768, holder) && plausible_state_ptr(holder)) {
+            uint8_t hbuf[0x1000];
+            if (read_block(holder, hbuf, sizeof(hbuf))) {
+                const uint32_t foffs[2] = {0x00, 0x40};
+                for (uint32_t eoff = 0; eoff + 0x48 <= sizeof(hbuf); eoff += 0x80) {
+                    if (scan_aborted()) return nullptr;
+                    if ((eoff & 0x3FF) == 0) Sleep(1);
+                    for (const uint32_t foff : foffs) {
+                        uint64_t cand = 0;
+                        snapshot_qword(hbuf, sizeof(hbuf), eoff + foff, cand);
+                        if (!plausible_state_ptr(cand)) continue;
+                        if (!read_state_snapshot(cand, buf, sizeof(buf))) continue;
+                        if (!header_ok_snapshot(buf, sizeof(buf))) continue;
+                        if (lua_State* found = accept_candidate_snapshot(cand, buf, sizeof(buf), script_context)) return found;
+                        if (holder_thread_ok(buf, sizeof(buf), script_context)) {
+                            g_found_pump_compatible = false;
+                            return reinterpret_cast<lua_State*>(cand);
+                        }
+                        if (!reported_rejection) {
+                            reported_rejection = true;
+                            emit("status", "", std::string("initializing: candidate rejected (holder slot +") + std::to_string(eoff + foff) + ")");
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Plaintext pointers stored directly in ScriptContext.
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (scan_aborted()) return nullptr;
