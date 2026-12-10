@@ -11,3 +11,6 @@ src-tauri/executor/vendor/luau/.git/
 *.sqlite3-wal
 .env
 .env.*
+
+__pycache__/
+*.pyc
