@@ -788,7 +788,7 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
     // Plaintext pointers stored directly in ScriptContext.
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (scan_aborted()) return nullptr;
-        if ((off & 0x3FF) == 0 && progress) progress();
+        if ((off & 0x3FF) == 0) { if (progress) progress(); Sleep(1); }
         uint64_t direct = 0;
         if (!read_sc(off, direct) || !direct) continue;
         if (lua_State* found = try_candidate(direct, "plain", off)) return found;
@@ -801,8 +801,11 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
     {
         constexpr uint32_t kDecryptSpan = 0x1000;
         for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
-            if ((off & 0xFF) == 0 && scan_aborted()) return nullptr;
-            if ((off & 0x3FF) == 0 && progress) progress();
+            if ((off & 0xFF) == 0) {
+                if (scan_aborted()) return nullptr;
+                Sleep(1);  // pace the worker: mostly-blocked threads survive; busy payload execution gets terminated (PID 8380 log)
+            }
+            if ((off & 0x3FF) == 0) { if (progress) progress(); Sleep(1); }
             uint64_t stored = 0;
             if (!read_sc(off, stored) || !stored) continue;
             const uint64_t addr = script_context + off;
@@ -831,13 +834,15 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             return try_candidate(plain, what, off);
         };
         for (uint32_t off = 0; off + sizeof(uint64_t) <= 0x2000; off += 8) {
-            if (scan_aborted()) return nullptr;
+            if ((off & 0xFF) == 0 && scan_aborted()) return nullptr;
+            if ((off & 0xFF) == 0) Sleep(1);
             uint64_t stored = 0;
             if (!read_sc(off, stored) || !stored) continue;
             if (lua_State* found = try_xorlow(script_context + off, stored, "xorlow", off)) return found;
         }
         for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
-            if (scan_aborted()) return nullptr;
+            if ((off & 0xFF) == 0 && scan_aborted()) return nullptr;
+            if ((off & 0xFF) == 0) Sleep(1);
             uint64_t holder = 0;
             if (!read_sc(off, holder) || !plausible_state_ptr(holder) || holder == script_context) continue;
             uint64_t stored = 0;
@@ -1107,14 +1112,21 @@ lua_State* find_lua_state(uint64_t script_context, const std::function<void()>& 
     //    path, so it cannot hang inside a wrong getter or fault a frame.
     if (lua_State* scanned = scan_for_lua_state(script_context, progress)) return scanned;
 
-    // 2) Signature-located client getter (guarded call, identity-validated).
-    //    Only reached when the read-only scan found nothing; the .text scan
-    //    itself is cached across attempts (g_sigscan_tried).
-    if (scan_aborted()) return nullptr;
-    if (lua_State* via_signature = try_signature_getters(script_context, progress)) return via_signature;
-
-    // 3) Client getter, guarded. Only attempted when the profile supplies a
-    //    nonzero RVA; SEH contains faults from stale RVAs.
+    // 2) Client getter, guarded. Only attempted when the profile supplies a
+    //    nonzero RVA; SEH contains faults from stale RVAs. (For 0.750 the
+    //    profile RVA is 0, so this is a no-op there.)
+    //
+    // NOTE: the signature-scan getter path (try_signature_getters) is
+    // intentionally NOT called from warmup any more. Live log (PID 8380,
+    // build 043be04): the warmup thread was externally terminated ~13s
+    // into attempt 1 during the busy .text-scan/getter phases — its tid
+    // vanished with no final emit while the service thread stayed alive.
+    // A synchronous call into an arbitrary .text candidate (or a ~100MB
+    // scan) keeps the worker executing mapped payload code continuously,
+    // which is exactly the pattern Hyperion kills. Read-only discovery
+    // plus Sleep-paced attempts keep the worker mostly blocked, which
+    // survived in earlier builds. Re-enable only from a hijacked legit
+    // thread, never from the timer-queue warmup worker.
     if (g_config.require_bypass && readable(script_context + g_config.require_bypass, 1)) {
         *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
     }

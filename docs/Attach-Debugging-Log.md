@@ -369,3 +369,34 @@ construction. Live probes additionally found the ExtraSpace pointer at
   `error: could not locate…` at 60s. The 145s freeze cannot recur:
   every loop now checks the deadline, and no client getter is called
   before the read-only scan has had its chance.
+
+### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
+
+New-build session in `exeki-payload.log`: SC found at 2s, plain candidate
+at slot +1896 (= **SC+0x768**) rejected, heartbeats to attempt 1 / 13s,
+then silence. Post-mortem (read-only, PID still alive at the time):
+
+- Warmup tid gone from the process thread list; service thread alive;
+  no final emit → external termination, not a clean deadline exit.
+  Deadline enforcement cannot save a killed thread.
+- SC+0x768 object dumped live: **stride-0x80 wrapper/array pool**
+  (`tt@+8`, `global@0x70 = 0x20000075`, no backlink/ownership) — not a
+  `lua_State`. Rejection was correct.
+- Full decrypt matrix over SC[0..0x2000] with generalized validation:
+  **0 hits**. Accessor-holder decrypts: only a page-aligned pool-page
+  false positive (`0x24f00000000`, `global@0x70 = 0`).
+
+**Survival patch:** signature-scan/getter path removed from warmup
+(code kept, call dropped — re-enable only from a hijacked legit thread);
+decrypt/plain/xor-low loops paced with `Sleep(1)` so the worker stays
+mostly blocked. Discovery is now read-only-only on the warmup thread.
+
+**Ownership census (partial, PID 9412 menu instance; PID churned
+8380 → 9412 → exited before completion):** top Shared by refcount
+`0x1f691747580` with **820 ExtraSpace references**; but **zero** heap
+qwords point at the derived ExtraSpace bases (`occ-0x18`), so either
+the Shared-field offset in ExtraSpace differs on 0.750 or threads store
+the ExtraSpace pointer shifted/encrypted. Rerun in-game with the
+combined-shift pass (`occ-Y`, Y in [-0x40..0x80]) once Roblox is
+relaunched in a game; that pins both the ExtraSpace layout and, via
+the thread candidates, the true `lua_State` permutation.
