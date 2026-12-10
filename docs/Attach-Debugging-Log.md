@@ -232,3 +232,31 @@ Build state: CI green on `022f7df` (run 48350486614), artifact
   `print("hello")` via GUI or direct injector+pipe test.
 - Roblox was relaunched headlessly for probing (PID 10776, home screen)
   and left running; Exeki was not running at time of writing.
+
+### Update — decrypt v2 live test + menu/wrapper probes (2026-12-10 later)
+
+- Live attach on `022f7df` (PID 27888): heartbeats flow every ~2s,
+  `decrypt candidate rejected at slot +4600` diagnostic fired (~5s in),
+  then attempt-1 heartbeats to 57s, then thread silence/death again.
+  Slot +4600 candidate verified live: `key=off` per-half `a+b` →
+  `plain = stored + 4600`, `tt@+1 == 9`, but **no ownership chain** at any
+  userdata/Shared offset → false positive (other VM/GC object). A later
+  attach rejected at slot `+5216` similarly.
+- Menu VM probe (headless relaunch, PID 21748, SC idx 71): VMValue
+  full-width slot scan over SC[0..0x2000] → 3 header candidates, none with
+  ownership chain. Menu core VM may not expose the game state slot the
+  same way; **use an in-game session for derivation**.
+- SC vtable dumped (RVA `0x742C370`, 48 slots; several `ret 0` stubs).
+  Wrapper objects referenced from SC (containing SC within 0x200) scanned
+  with slot/base/SC/off/vtable/module keys × all ops: **0 hits**.
+- lfdyn `ValidState` (their current layout) criteria captured for the
+  next session: `tt@+0`, `status@+3 ≤ 6`, `ci@0x08, stack_last@0x10,
+  global@0x18, top@0x20, base@0x28, stack@0x30, gt@0x68, end_ci@0x70,
+  base_ci@0x78, userdata@0x80`, `sizeof(CallInfo)=48`,
+  `global.mainthread@+0x2E8` with byte0 `== LUA_TTHREAD`,
+  `ExtraSpace.shared@+0x18`, `Shared.scriptContext@+0x28`.
+  Our live candidates match this at no shift — 0.750 layout is still
+  unconfirmed; treat lfdyn layout as a hypothesis to test, not truth.
+- Roblox exited again during probing (user-closed / single-instance
+  handoff). Next session must start from a stable **in-game** PID;
+  re-derive SC/base per process (ASLR) before probing.
