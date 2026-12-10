@@ -824,8 +824,47 @@ uint64_t find_script_context() {
     // Fallback that survives scheduler/job layout changes across updates.
     return find_script_context_via_fake_datamodel();
 }
+// Trial ScriptContext vtable slots through the VEH-guarded getter call.
+// ScriptContext::getGlobalState (the client function executors call to
+// obtain the main lua_State) may occupy a vtable slot on this client.
+// Only a result that provably belongs to this ScriptContext (shared
+// identity chain) is accepted; faults from wrong slots are contained by
+// the VEH and simply yield nullptr. Runs BEFORE the brute-force scan so
+// discovery completes in milliseconds when it works.
+lua_State* try_vtable_getters(uint64_t script_context) {
+    static bool reported_rejection = false;
+    uint64_t vtable = 0;
+    if (!read_value(script_context, vtable) || !vtable) return nullptr;
+    for (uint32_t slot = 0; slot < 64; ++slot) {
+        if (g_shutdown.load()) return nullptr;
+        uint64_t fn = 0;
+        if (!read_value(vtable + slot * sizeof(uint64_t), fn) || !fn) continue;
+        if (!readable(fn, 16)) continue;
+        uint32_t head = 0;
+        if (!read_value(fn, head)) continue;
+        const uint32_t low3 = head & 0xFFFFFF;
+        // Skip trivial ret stubs: xor eax,eax; ret (33 C0 C3) / mov eax,0; ret
+        // is 32 C0 C3 in LE bytes => low3 0xC3C032; plain ret variants C2/C3.
+        if (low3 == 0xC3C032 || low3 == 0xC3C033 || (head & 0xFFFF) == 0x00C2) continue;
+        bool faulted = false;
+        lua_State* st = exeki_call_get_lua_state_guarded(fn, script_context, &faulted);
+        if (faulted || !st) continue;
+        if (state_belongs_to_sc(st, script_context)) return st;
+        if (!reported_rejection) {
+            reported_rejection = true;
+            emit("status", "",
+                 std::string("initializing: vtable getter candidate rejected at slot ") +
+                     std::to_string(slot));
+        }
+    }
+    return nullptr;
+}
+
 lua_State* find_lua_state(uint64_t script_context, const std::function<void()>& progress) {
     if (!script_context) return nullptr;
+
+    // 0) Vtable getter trial (guarded calls, identity-validated).
+    if (lua_State* via_vtable = try_vtable_getters(script_context)) return via_vtable;
 
     // 1) Read-only scan first (no client call). Rejects false positives via
     //    strict lua_State + global->mainthread identity validation.
