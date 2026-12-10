@@ -1,41 +1,21 @@
-// Guarded client-getter call via a vectored exception handler.
-// MSVC forbids __try in any TU built with C++ EH (/EHsc), and the payload
-// is built /EHsc throughout. A one-shot VEH that rewrites RIP to the call
-// return address contains faults from a stale getter RVA without any SEH
-// syntax, so this file compiles cleanly alongside the /EHsc payload.
+// SEH-guarded client-getter call with real structured-exception unwinding.
+//
+// This TU is compiled /EHs-c- (see CMakeLists.txt, same treatment as
+// bootstrap.cpp), so __try/__except is legal here while the rest of the
+// payload builds /EHsc. A fault inside a stale/wrong getter RVA unwinds
+// through .pdata, restoring callee-saved registers before control returns
+// to the caller.
+//
+// The previous vectored-handler approach rewrote RIP/RSP to the faulting
+// frame's return slot. That abandons the call without restoring the
+// registers the getter may already have clobbered, so the caller resumed
+// with a violated ABI — a hang/crash far more often than a clean reject,
+// and a prime suspect for warmup threads wedging mid-getter-trial.
 #include <Windows.h>
 
 #include <cstdint>
 
 struct lua_State;
-
-namespace {
-
-struct GuardState {
-    volatile bool active = false;
-    volatile bool faulted = false;
-};
-
-GuardState g_guard;
-
-LONG CALLBACK guarded_handler(EXCEPTION_POINTERS* info) {
-    if (!g_guard.active || !info || !info->ContextRecord) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    CONTEXT* ctx = info->ContextRecord;
-    // Abandon the faulting call: return null (RAX=0) to the caller return
-    // address currently on the stack, restoring RSP past the return slot.
-    if (ctx->Rsp == 0) return EXCEPTION_CONTINUE_SEARCH;
-    const uint64_t return_address = *reinterpret_cast<const uint64_t*>(ctx->Rsp);
-    if (return_address == 0) return EXCEPTION_CONTINUE_SEARCH;
-    ctx->Rax = 0;
-    ctx->Rip = return_address;
-    ctx->Rsp += sizeof(uint64_t);
-    g_guard.faulted = true;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-}  // namespace
 
 extern "C" lua_State* exeki_call_get_lua_state_guarded(uint64_t getter_addr, uint64_t script_context, bool* faulted) {
     *faulted = false;
@@ -43,20 +23,12 @@ extern "C" lua_State* exeki_call_get_lua_state_guarded(uint64_t getter_addr, uin
     const auto getter = reinterpret_cast<Getter>(getter_addr);
     uint64_t null_identity = 0;
     uint64_t null_script = 0;
-    g_guard.active = true;
-    g_guard.faulted = false;
-    PVOID handle = AddVectoredExceptionHandler(1, guarded_handler);
-    if (!handle) {
-        g_guard.active = false;
+    lua_State* result = nullptr;
+    __try {
+        result = getter(script_context, &null_identity, &null_script);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         *faulted = true;
-        return nullptr;
-    }
-    lua_State* result = getter(script_context, &null_identity, &null_script);
-    RemoveVectoredExceptionHandler(handle);
-    g_guard.active = false;
-    if (g_guard.faulted) {
-        *faulted = true;
-        return nullptr;
+        result = nullptr;
     }
     return result;
 }

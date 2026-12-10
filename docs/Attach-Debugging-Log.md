@@ -268,3 +268,104 @@ Build state: CI green on `022f7df` (run 48350486614), artifact
   succeeds without external probing; vendored-header offset updates in
   `lstate.h`/`luau_host.cpp` are still required before `schedule_pump`
   can safely touch the state (next step once a state validates live).
+
+## 8. Internet research + fix for the 145s hang (2026-12-11)
+
+Recurring report on `037010a`: dialog reaches `Attaching… (145s)` with the
+last payload line `initializing: found ScriptContext, locating Lua state
+(attempt 2, 13s)...`, then silence. The `037010a` changes (brute-force
+removal, sigscan cache) did not fix it. Deep research against public
+0.750 sources found three compounding defects:
+
+### 8.1 Public 0.750 offsets contradict both validators in the payload
+
+- **Vexor validated dump** (`getvexor.fyi/offsets.hpp`, dumped 08/12/2026
+  for exactly `version-70bb79661b974de9`, 498 offsets validated):
+  `lua_State.global = 0x70`, `lua_State.ci = 0x78`,
+  `global_State.mainthread = 0x3E8`, `GCObject.tt = 0x1`,
+  `TaskScheduler.Pointer = 0x9AAE938`, `FakeDataModel.Pointer = 0x9B1EF88`
+  (matches profile). Also `LuaVM.lua_gc = 0x24D69F0`.
+- **rbxoffsets verified dump** (1714 offsets, same version): no
+  `lua_State`/`GetGlobalState` entries at all (external-only dump);
+  `FakeDataModel.Pointer = 0x9B1EF88`, `RealDataModel = 0x1F8` agree.
+- **lfdyn/RobloxExecutor** (working executor, current source):
+  `KiGetLuaState(SC)` is a *pure read-only* slot decrypt — scan
+  `SC+0x0..0x1000`, four per-half ops keyed by slot address only
+  (`b-a`, `a+b`, `a^b`, `a-b`), validated by `Helpers::ValidState`
+  (`tt`, `status<=6`, stack/CI ranges incl. `sizeof(CallInfo)==48`,
+  `userdata->shared->scriptContext == SC`,
+  `global->mainthread` byte0 `== LUA_TTHREAD`). No getter RVA, no
+  brute force.
+- **SkidBase** `Offsets.h` (`GetGlobalState` RVA exists per-version but
+  is version-specific; not transplantable to 0.750).
+
+Conclusion: the true 0.750 `lua_State` (`global@0x70`, `ci@0x78`) matches
+**neither** the vendored 0.749 header (`global@0x48`, `ci@0x38`,
+`mainthread@0x70`) **nor** the lfdyn header (`global@0x18`, `ci@0x08`,
+`mainthread@0x2E8`). Every live candidate was therefore rejected by
+construction. Live probes additionally found the ExtraSpace pointer at
+**+0x68** — an offset the C++ `state_belongs_to_sc` list
+(`0x10/0x80/0x78/0x48/0x28`) did not even try. The constant field at
++0x70 in probe candidates is exactly a shared `global` pointer.
+
+### 8.2 Why `037010a` still hung for 145s
+
+1. **No internal deadline.** `warmup_loop` checked its 60s deadline only
+   *between* attempts. `find_lua_state` had no deadline: one slow
+   attempt (decrypt matrix = 1024 slots × 24 candidates, each with
+   scattered-pointer `VirtualQuery`s through Hyperion) or one wedged
+   getter call ran unbounded while the frontend timer counted to 145s.
+2. **Unsafe getter guard.** `seh_getter.cpp` used a VEH that rewrote
+   RIP/RSP to the faulting frame's return slot. That does not restore
+   callee-saved registers a faulting getter already clobbered, so the
+   caller resumed with a violated ABI — usually a hang, not a reject.
+   Signature candidates were also called *before* the read-only scan.
+3. **Validation order/cost.** `state_belongs_to_sc` (up to ~35 reads)
+   ran before the cheap structural checks, per candidate.
+
+### 8.3 Fix applied (working tree, pending CI + live test)
+
+- **Internal deadline everywhere:** `g_warmup_deadline` +
+  `scan_aborted()` checked in plain/decrypt/xor-low scans, the `.text`
+  signature scan, and getter-candidate loops. Warmup now always ends
+  by ~60s with a clean `error:` line.
+- **Snapshot validation:** one guarded 0x90-byte read per candidate;
+  all field checks run on the buffer. Range/alignment/image-range
+  prefilter (`plausible_state_ptr`) rejects garbage plaintexts with
+  zero syscalls.
+- **Slot-only decrypt (lfdyn scheme):** 4 ops/slot over `SC[0..0x1000]`
+  instead of the 24-candidate matrix (~6× fewer Hyperion-visible reads).
+- **Generic 0.750 layout acceptance:** `global@0x70` + `ci@0x78`
+  (Vexor) + mainthread self-backlink searched in `global[0..0x600]`
+  (0x3E8 expected) + generalized ownership chain (any userdata offset,
+  priority 0x68 first; `shared@+0x18`, `scriptContext@+0x28` verified
+  live) + ordered stack quadruple + CallInfo bracket (`%48`).
+  Found offsets are recorded in a diagnostic string.
+- **Discovery order:** profile slot → plain/decrypt/xor-low (read-only)
+  → signature getter → profile getter. Client code is no longer called
+  when the read-only path succeeds. Signature scan now also reads one
+  pattern-length past each 64KB chunk (cross-boundary hits were missed).
+- **Real SEH getter guard:** `seh_getter.cpp` rewritten with
+  `__try/__except(EXCEPTION_EXECUTE_HANDLER)`; TU compiled `/EHs-c-`
+  per-source in CMake (same pattern as `bootstrap.cpp`).
+- **Pump-safety gate (fail-closed):** if the found state matches a
+  non-vendored layout, warmup emits
+  `error: located the Lua state (0.750 layout: global@0x70 ci@0x78
+  mainthread@global+0x… userdata@0x… shared.ScriptContext@0x…
+  stack@0x… base@0x… top@0x… stack_last@0x… base_ci@0x… end_ci@0x…),
+  but the vendored VM headers describe the 0.749 layout…` **instead of**
+  scheduling the pump on a mismatched layout (which would corrupt the
+  client). That line is the exact header-port input for step P1 in
+  `NEXT_ACTIONS.md`; paste it back after the live test.
+
+### 8.4 Expected behavior on next live test (in-game attach, once)
+
+- Decrypt/plain hit + vendored layout → `scheduling Lua pump…` → `ready`
+  in seconds.
+- Decrypt/plain hit + 0.750 layout → the `error: located the Lua state
+  (0.750 layout: …)` line above within seconds (no hang). Report that
+  exact line; headers get ported from it next.
+- No hit anywhere → attempts cycle visibly and a clean
+  `error: could not locate…` at 60s. The 145s freeze cannot recur:
+  every loop now checks the deadline, and no client getter is called
+  before the read-only scan has had its chance.

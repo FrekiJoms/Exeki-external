@@ -154,8 +154,13 @@ target_link_options(exeki-payload PRIVATE
 set_source_files_properties(payload/bootstrap.cpp PROPERTIES
   COMPILE_OPTIONS "/GS-;/EHs-c-"
 )
-# Vectored-exception guarded call TU: no SEH syntax, builds with the
-# target /EHsc flags like the rest of the payload. No special options.
+# SEH-guarded getter TU: real __try/__except unwinding. Lifetimes in that
+# TU are POD-only, so /EHs-c- (no C++ EH) is safe there and required —
+# __try is rejected in /EHsc functions. A VEH abandon-frame hack cannot
+# restore callee-saved registers clobbered by a faulting getter.
+set_source_files_properties(payload/seh_getter.cpp PROPERTIES
+  COMPILE_OPTIONS "/EHs-c-;/GS-"
+)
 
 # ---------------------------------------------------------------------------
 # Injector core, CLI, and integration test

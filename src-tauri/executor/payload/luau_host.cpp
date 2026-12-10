@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -514,256 +515,336 @@ std::string instance_class_name(uint64_t instance) {
     return name;
 }
 
-// Cheap header gate: type tag at +1 and status at +3 must match a thread
-// before any field reads. Most heap pointers fail here in a single read
-// instead of after ~11 field reads in looks_like_lua_state.
-bool header_is_thread_state(uint64_t candidate) {
-    uint32_t header = 0;
-    if (!read_value(candidate, header)) return false;
-    const uint32_t tt = (header >> 8) & 0xFF;
-    const uint32_t status = (header >> 24) & 0xFF;
-    return tt == static_cast<uint32_t>(LUA_TTHREAD) &&
-           (status == static_cast<uint32_t>(LUA_OK) || status == static_cast<uint32_t>(LUA_YIELD));
+// --- Snapshot-based layout validation ---
+// Discovery reads one 0x90-byte snapshot per surviving candidate and runs
+// every structural check against that buffer, so validation costs one
+// guarded read instead of ~15 read_value/VirtualQuery calls. Three layouts
+// are recognised:
+//  * vendored 0.749 (pump-compatible: the vendored VM headers match it);
+//  * 0.750 generic (Vexor validated dump for version-70bb79661b974de9:
+//    lua_State.global@0x70, lua_State.ci@0x78, global_State.mainthread
+//    searched generically with 0x3E8 known; live probes place
+//    ExtraSpace/userdata at +0x68 and Shared.scriptContext at +0x28);
+//  * lfdyn current (tt@+0, global@0x18, ci@0x08, userdata@0x80).
+// The generic check identifies fields by role (mainthread self-backlink
+// in global_State, userdata->shared->ScriptContext ownership chain, an
+// ordered stack quadruple, a CallInfo bracket around ci@0x78) rather
+// than by assuming a full field permutation, and records the offsets it
+// found in g_found_layout_diag for the header-port step.
+
+constexpr size_t kStateSnapshotSize = 0x90;
+
+std::chrono::steady_clock::time_point g_warmup_deadline{};
+bool g_warmup_deadline_set = false;
+bool g_found_pump_compatible = false;
+bool g_sig_rejection_reported = false;
+std::string g_found_layout_diag;
+
+bool scan_aborted() {
+    if (g_shutdown.load()) return true;
+    return g_warmup_deadline_set && std::chrono::steady_clock::now() >= g_warmup_deadline;
 }
 
-bool looks_like_lua_state(lua_State* L) {
-    if (!L || !readable(reinterpret_cast<uint64_t>(L), sizeof(lua_State))) return false;
-    const uint64_t base = reinterpret_cast<uint64_t>(L);
-    if (!readable(base, 0x88)) return false;
-    if (!header_is_thread_state(base)) return false;
-    uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
-    uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
-    if (!read_value(base + 0x48, global)) return false;
-    if (!read_value(base + 0x50, stack)) return false;
-    if (!read_value(base + 0x58, stack_base)) return false;
-    if (!read_value(base + 0x60, top_value)) return false;
-    if (!read_value(base + 0x40, stack_last)) return false;
-    if (!read_value(base + 0x38, ci)) return false;
-    if (!read_value(base + 0x70, base_ci)) return false;
-    if (!read_value(base + 0x78, gt)) return false;
-    if (!read_value(base + 0x10, userdata)) return false;
-    if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
-    uint64_t mainthread = 0;
-    if (!read_value(global + 0x70, mainthread)) return false;
-    if (!mainthread || !readable(mainthread, 8)) return false;
-    if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
-    uint64_t gc_threshold = 0, total_bytes = 0;
-    if (!read_value(global + 0x00, gc_threshold)) return false;
-    if (!read_value(global + 0x08, total_bytes)) return false;
-    if (gc_threshold == 0 || total_bytes == 0) return false;
+bool plausible_state_ptr(uint64_t p) {
+    if (p < 0x10000 || p >= 0x800000000000ULL || (p & 7) != 0) return false;
+    // Heap states never live inside the client image; rejecting the image
+    // range kills most garbage plaintexts without a syscall.
+    if (g_config.target_base && p >= g_config.target_base &&
+        p < g_config.target_base + 0x20000000ULL) return false;
     return true;
 }
-// Strong identity check: L->userdata (RobloxExtraSpace) -> +0x18 Shared ->
-// +0x28 ScriptContext must point back at this ScriptContext. Offsets per
-// current executor research (RobloxExtraSpace::shared == 0x18,
-// Shared::scriptContext == 0x28).
-bool state_belongs_to_sc(lua_State* L, uint64_t script_context) {
-    if (!L || !script_context) return false;
-    const uint64_t base = reinterpret_cast<uint64_t>(L);
-    // userdata offset and Shared::scriptContext offset vary by client
-    // version across public dumps (0x10/0x78 userdata; 0x28/0x10 shared
-    // scriptContext). Try the documented variants; the chain must end
-    // exactly at this ScriptContext, so false positives are negligible.
-    const uint32_t userdata_offsets[] = {0x10, 0x80, 0x78, 0x48, 0x28};
-    const uint32_t shared_sc_offsets[] = {0x28, 0x10, 0x18, 0x20, 0x30};
-    for (const uint32_t uoff : userdata_offsets) {
-        uint64_t userdata = 0, shared = 0;
-        if (!read_value(base + uoff, userdata) || !userdata) continue;
-        if (!read_value(userdata + 0x18, shared) || !shared) continue;
-        for (const uint32_t soff : shared_sc_offsets) {
+
+bool snapshot_qword(const uint8_t* buf, size_t size, uint32_t off, uint64_t& out) {
+    if (off + sizeof(uint64_t) > size) return false;
+    std::memcpy(&out, buf + off, sizeof(out));
+    return true;
+}
+
+bool read_state_snapshot(uint64_t addr, uint8_t* buf, size_t size) {
+    return plausible_state_ptr(addr) && read_block(addr, buf, size);
+}
+
+bool header_ok_snapshot(const uint8_t* buf, size_t size) {
+    if (size >= 4 && buf[1] == LUA_TTHREAD && buf[3] <= LUA_BREAK) return true;
+    if (size >= 1 && buf[0] == LUA_TTHREAD) return true;
+    if (size > 8 && buf[8] == LUA_TTHREAD) return true;
+    return false;
+}
+
+std::string hex_off(uint64_t v) {
+    char tmp[32];
+    std::snprintf(tmp, sizeof(tmp), "0x%llx", static_cast<unsigned long long>(v));
+    return tmp;
+}
+
+bool belongs_from_snapshot(const uint8_t* buf, size_t size, uint64_t script_context,
+                           uint32_t* found_uoff, uint32_t* found_soff) {
+    auto try_uoff = [&](uint32_t uoff) -> bool {
+        uint64_t userdata = 0;
+        if (!snapshot_qword(buf, size, uoff, userdata) || !plausible_state_ptr(userdata)) return false;
+        uint64_t shared = 0;
+        if (!read_value(userdata + 0x18, shared) || !plausible_state_ptr(shared)) return false;
+        uint8_t sbuf[0x48];
+        if (!read_block(shared, sbuf, sizeof(sbuf))) return false;
+        for (uint32_t soff = 0; soff + sizeof(uint64_t) <= sizeof(sbuf); soff += 8) {
             uint64_t owner = 0;
-            if (read_value(shared + soff, owner) && owner == script_context) return true;
+            snapshot_qword(sbuf, sizeof(sbuf), soff, owner);
+            if (owner == script_context) {
+                if (found_uoff) *found_uoff = uoff;
+                if (found_soff) *found_soff = soff;
+                return true;
+            }
+        }
+        return false;
+    };
+    const uint32_t priority[] = {0x68, 0x10, 0x80, 0x78, 0x48, 0x70, 0x28};
+    for (const uint32_t uoff : priority) {
+        if (try_uoff(uoff)) return true;
+    }
+    for (uint32_t uoff = 0x08; uoff + sizeof(uint64_t) <= size; uoff += 8) {
+        bool listed = false;
+        for (const uint32_t p : priority) listed = listed || p == uoff;
+        if (!listed && try_uoff(uoff)) return true;
+    }
+    return false;
+}
+
+bool find_mainthread_slot(uint64_t global, uint64_t self, uint32_t& found_off) {
+    if (!plausible_state_ptr(global)) return false;
+    uint8_t gbuf[0x600];
+    if (read_block(global, gbuf, sizeof(gbuf))) {
+        for (uint32_t off = 0; off + sizeof(uint64_t) <= sizeof(gbuf); off += 8) {
+            uint64_t v = 0;
+            snapshot_qword(gbuf, sizeof(gbuf), off, v);
+            if (v == self) {
+                found_off = off;
+                return true;
+            }
+        }
+        return false;
+    }
+    const uint32_t known[] = {0x3E8, 0x70, 0x2E8};
+    for (const uint32_t off : known) {
+        uint64_t v = 0;
+        if (read_value(global + off, v) && v == self) {
+            found_off = off;
+            return true;
         }
     }
     return false;
 }
 
-// Standard-Luau header variant (tt at +8 instead of the vendored +1), in
-// case a client update restructured lua_State's GC header.
-bool header_is_thread_state_alt(uint64_t candidate) {
-    uint32_t header = 0;
-    if (read_value(candidate, header) && (header & 0xFF) == static_cast<uint32_t>(LUA_TTHREAD)) {
-        return true;
-    }
-    uint16_t tt = 0;
-    if (!read_value(candidate + 8, tt)) return false;
-    return tt == static_cast<uint16_t>(LUA_TTHREAD);
+bool vendored_layout_ok(const uint8_t* buf, size_t size) {
+    if (size < 0x88) return false;
+    if (!(buf[1] == LUA_TTHREAD && (buf[3] == LUA_OK || buf[3] == LUA_YIELD))) return false;
+    uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
+    uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
+    if (!snapshot_qword(buf, size, 0x48, global) || !snapshot_qword(buf, size, 0x50, stack) ||
+        !snapshot_qword(buf, size, 0x58, stack_base) || !snapshot_qword(buf, size, 0x60, top_value) ||
+        !snapshot_qword(buf, size, 0x40, stack_last) || !snapshot_qword(buf, size, 0x38, ci) ||
+        !snapshot_qword(buf, size, 0x70, base_ci) || !snapshot_qword(buf, size, 0x78, gt) ||
+        !snapshot_qword(buf, size, 0x10, userdata)) return false;
+    if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
+    uint64_t mainthread = 0;
+    if (!read_value(global + 0x70, mainthread) || !mainthread || !readable(mainthread, 8)) return false;
+    if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
+    uint64_t gc_threshold = 0, total_bytes = 0;
+    if (!read_value(global, gc_threshold) || !read_value(global + 0x08, total_bytes)) return false;
+    return gc_threshold != 0 && total_bytes != 0;
 }
 
-// lfdyn-layout validation (their current lua_State/global_State offsets):
-// tt@+0, status@+3, ci@0x08, stack_last@0x10, global@0x18, top@0x20,
-// base@0x28, stack@0x30, gt@0x68, end_ci@0x70, base_ci@0x78,
-// userdata@0x80; global.mainthread@+0x2E8 with byte0 == LUA_TTHREAD.
-// Mirrors Scheduler::Helpers::ValidState from lfdyn/RobloxExecutor.
-bool looks_like_lfdyn(lua_State* L, uint64_t script_context) {
-    if (!L) return false;
-    const uint64_t base = reinterpret_cast<uint64_t>(L);
-    if (!readable(base, 0x88)) return false;
-    uint8_t tt = 0, status = 0;
-    if (!read_value(base, tt) || tt != LUA_TTHREAD) return false;
-    if (!read_value(base + 3, status) || status > 6) return false;
+bool lfdyn_layout_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t script_context) {
+    (void)base;
+    if (size < 0x88) return false;
+    if (buf[0] != LUA_TTHREAD || buf[3] > LUA_BREAK) return false;
     uint64_t global = 0, userdata = 0, gt = 0;
-    uint64_t stack = 0, stack_last = 0, top = 0, stack_base = 0;
+    uint64_t stack = 0, stack_last = 0, top_value = 0, stack_base = 0;
     uint64_t ci = 0, base_ci = 0, end_ci = 0;
-    if (!read_value(base + 0x18, global) || !read_value(base + 0x80, userdata) ||
-        !read_value(base + 0x68, gt) || !global || !userdata || !gt) return false;
-    if (!read_value(base + 0x30, stack) || !read_value(base + 0x10, stack_last) ||
-        !read_value(base + 0x20, top) || !read_value(base + 0x28, stack_base) ||
-        !read_value(base + 0x08, ci) || !read_value(base + 0x78, base_ci) ||
-        !read_value(base + 0x70, end_ci)) return false;
+    if (!snapshot_qword(buf, size, 0x18, global) || !snapshot_qword(buf, size, 0x80, userdata) ||
+        !snapshot_qword(buf, size, 0x68, gt) || !global || !userdata || !gt) return false;
+    if (!snapshot_qword(buf, size, 0x30, stack) || !snapshot_qword(buf, size, 0x10, stack_last) ||
+        !snapshot_qword(buf, size, 0x20, top_value) || !snapshot_qword(buf, size, 0x28, stack_base) ||
+        !snapshot_qword(buf, size, 0x08, ci) || !snapshot_qword(buf, size, 0x78, base_ci) ||
+        !snapshot_qword(buf, size, 0x70, end_ci)) return false;
     if (!stack || stack_last < stack || stack_last - stack > 64ull * 1024 * 1024 ||
-        stack_base < stack || top < stack_base || top > stack_last) return false;
+        stack_base < stack || top_value < stack_base || top_value > stack_last) return false;
     if (!base_ci || ci < base_ci || end_ci < ci || end_ci - base_ci > 16ull * 1024 * 1024 ||
         (ci - base_ci) % 48 != 0) return false;
-    if (!state_belongs_to_sc(L, script_context)) return false;
+    if (!belongs_from_snapshot(buf, size, script_context, nullptr, nullptr)) return false;
     uint64_t mainthread = 0;
     if (!read_value(global + 0x2E8, mainthread) || !mainthread) return false;
     uint8_t main_tt = 0;
     return read_value(mainthread, main_tt) && main_tt == LUA_TTHREAD;
 }
 
-bool state_is_main_thread(lua_State* L) {
-    uint64_t global = 0, mainthread = 0;
-    if (!read_value(reinterpret_cast<uint64_t>(L) + 0x48, global) || !global) return false;
-    if (!read_value(global + 0x70, mainthread)) return false;
-    return mainthread == reinterpret_cast<uint64_t>(L);
+bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t script_context) {
+    if (size < 0x80 || !header_ok_snapshot(buf, size)) return false;
+    uint64_t global = 0, ci = 0;
+    if (!snapshot_qword(buf, size, 0x70, global) || !snapshot_qword(buf, size, 0x78, ci)) return false;
+    if (!plausible_state_ptr(global) || !plausible_state_ptr(ci)) return false;
+    struct Qv { uint32_t off; uint64_t v; };
+    Qv qs[24];
+    size_t nq = 0;
+    for (uint32_t off = 0x08; off + sizeof(uint64_t) <= size && nq < 24; off += 8) {
+        uint64_t v = 0;
+        snapshot_qword(buf, size, off, v);
+        if (plausible_state_ptr(v)) qs[nq++] = {off, v};
+    }
+    bool ci_ok = false;
+    uint32_t ci_base_off = 0, ci_end_off = 0;
+    for (size_t i = 0; i < nq && !ci_ok; ++i) {
+        if (qs[i].v > ci || ci - qs[i].v > 16ull * 1024 * 1024 || (ci - qs[i].v) % 48 != 0) continue;
+        for (size_t j = 0; j < nq; ++j) {
+            if (qs[j].v >= ci && qs[j].v - qs[i].v <= 16ull * 1024 * 1024) {
+                ci_ok = true;
+                ci_base_off = qs[i].off;
+                ci_end_off = qs[j].off;
+                break;
+            }
+        }
+    }
+    if (!ci_ok) return false;
+    bool stack_ok = false;
+    uint32_t quad[4] = {0, 0, 0, 0};
+    for (size_t a = 0; a < nq && !stack_ok; ++a)
+        for (size_t b = 0; b < nq && !stack_ok; ++b)
+            for (size_t c = 0; c < nq && !stack_ok; ++c)
+                for (size_t d = 0; d < nq && !stack_ok; ++d) {
+                    if (b == a || c == a || c == b || d == a || d == b || d == c) continue;
+                    const uint64_t lo = qs[a].v, m1 = qs[b].v, m2 = qs[c].v, hi = qs[d].v;
+                    if (lo <= m1 && m1 <= m2 && m2 <= hi && hi > lo && hi - lo <= 64ull * 1024 * 1024) {
+                        stack_ok = true;
+                        quad[0] = qs[a].off; quad[1] = qs[b].off; quad[2] = qs[c].off; quad[3] = qs[d].off;
+                    }
+                }
+    if (!stack_ok) return false;
+    uint32_t mt_off = 0;
+    if (!find_mainthread_slot(global, base, mt_off)) return false;
+    uint32_t uoff = 0, soff = 0;
+    if (!belongs_from_snapshot(buf, size, script_context, &uoff, &soff)) return false;
+    g_found_layout_diag = "0.750 layout: global@0x70 ci@0x78 mainthread@global+" + hex_off(mt_off) +
+                          " userdata@" + hex_off(uoff) + " shared.ScriptContext@" + hex_off(soff) +
+                          " stack@" + hex_off(quad[0]) + " base@" + hex_off(quad[1]) +
+                          " top@" + hex_off(quad[2]) + " stack_last@" + hex_off(quad[3]) +
+                          " base_ci@" + hex_off(ci_base_off) + " end_ci@" + hex_off(ci_end_off);
+    return true;
 }
 
-lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off) {
+enum class LayoutKind { None, Vendored, Generic0750, Lfdyn };
+
+lua_State* accept_candidate_snapshot(uint64_t addr, const uint8_t* buf, size_t size, uint64_t script_context) {
+    LayoutKind kind = LayoutKind::None;
+    if (vendored_layout_ok(buf, size)) {
+        kind = LayoutKind::Vendored;
+    } else if (layout_0750_ok(buf, size, addr, script_context)) {
+        kind = LayoutKind::Generic0750;
+    } else if (lfdyn_layout_ok(buf, size, addr, script_context)) {
+        kind = LayoutKind::Lfdyn;
+    }
+    if (kind == LayoutKind::None) return nullptr;
+    g_found_pump_compatible = kind == LayoutKind::Vendored;
+    if (kind == LayoutKind::Lfdyn && g_found_layout_diag.empty()) {
+        g_found_layout_diag = "lfdyn layout: global@0x18 ci@0x08 userdata@0x80 mainthread@global+0x2e8";
+    }
+    return reinterpret_cast<lua_State*>(addr);
+}
+
+lua_State* probe_state_pointer_slot(uint64_t base_addr, uint32_t field_off, uint64_t script_context) {
     if (!field_off) return nullptr;
     uint64_t raw = 0;
-    if (!read_value(base_addr + field_off, raw) || !raw) return nullptr;
-    auto* candidate = reinterpret_cast<lua_State*>(raw);
-    return looks_like_lua_state(candidate) ? candidate : nullptr;
+    if (!read_value(base_addr + field_off, raw) || !plausible_state_ptr(raw)) return nullptr;
+    uint8_t buf[kStateSnapshotSize];
+    if (!read_state_snapshot(raw, buf, sizeof(buf)) || !header_ok_snapshot(buf, sizeof(buf))) return nullptr;
+    return accept_candidate_snapshot(raw, buf, sizeof(buf), script_context);
 }
 
 lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void()>& progress) {
     if (!script_context) return nullptr;
     if (g_config.sc_lua_state) {
-        if (lua_State* s = probe_state_pointer_slot(script_context, g_config.sc_lua_state)) return s;
+        if (lua_State* s = probe_state_pointer_slot(script_context, g_config.sc_lua_state, script_context)) return s;
     }
-    // One-level scan: state reachable from ScriptContext fields or one hop.
-    // Bounded and read-only; avoids calling an unverified getter.
-    // Work from bulk snapshots where possible: the previous per-qword
-    // read_value loop issued a VirtualQuery for every field of every
-    // candidate (hundreds of thousands per scan), so a single failed scan
-    // took seconds and warmup burned its whole 60s deadline producing no
-    // visible progress. Falls back to per-field reads when a block crosses
-    // a region boundary.
+    // Bulk snapshot of the ScriptContext: slot reads come from memory, not
+    // syscalls. Candidate validation is snapshot-based (see above).
     constexpr uint32_t kScanSpan = 0x2000;
     alignas(8) uint64_t sc_block[kScanSpan / sizeof(uint64_t)]{};
     const bool sc_bulk = read_block(script_context, sc_block, sizeof(sc_block));
     auto read_sc = [&](uint32_t off, uint64_t& value) -> bool {
-        if (sc_bulk) {
-            value = sc_block[off / sizeof(uint64_t)];
-            return true;
-        }
+        if (sc_bulk) { value = sc_block[off / sizeof(uint64_t)]; return true; }
         return read_value(script_context + off, value);
     };
+    uint8_t buf[kStateSnapshotSize];
+    bool reported_rejection = false;
+    auto try_candidate = [&](uint64_t plain, const char* what, uint32_t off) -> lua_State* {
+        if (!plausible_state_ptr(plain)) return nullptr;
+        if (!read_state_snapshot(plain, buf, sizeof(buf))) return nullptr;
+        if (!header_ok_snapshot(buf, sizeof(buf))) return nullptr;
+        if (lua_State* found = accept_candidate_snapshot(plain, buf, sizeof(buf), script_context)) return found;
+        if (!reported_rejection) {
+            reported_rejection = true;
+            emit("status", "", std::string("initializing: candidate rejected (") + what + " slot +" + std::to_string(off) + ")");
+        }
+        return nullptr;
+    };
+    // Plaintext pointers stored directly in ScriptContext.
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
-        if (g_shutdown.load()) return nullptr;
+        if (scan_aborted()) return nullptr;
+        if ((off & 0x3FF) == 0 && progress) progress();
         uint64_t direct = 0;
         if (!read_sc(off, direct) || !direct) continue;
-        auto* candidate = reinterpret_cast<lua_State*>(direct);
-        if ((header_is_thread_state(direct) || header_is_thread_state_alt(direct)) &&
-            (looks_like_lua_state(candidate) || looks_like_lfdyn(candidate, script_context))) return candidate;
+        if (lua_State* found = try_candidate(direct, "plain", off)) return found;
     }
-    // Encrypted-slot scan (how current executors find the state on newer
-    // clients): the lua_State pointer inside ScriptContext is stored
-    // obfuscated as two 32-bit halves keyed by the slot address (or the
-    // ScriptContext base). Plain-pointer scans see only ciphertext and
-    // find nothing — this decrypts each slot with the common ops and
-    // validates the result as a thread of this ScriptContext.
+    // Encrypted slot, slot-address keying only (lfdyn KiGetLuaState): two
+    // 32-bit halves keyed by the slot address, four ops. This is the scheme
+    // working executors use; the previous 24-candidates/slot matrix
+    // (base/off keyings + full-width ops) found nothing extra on any client
+    // and multiplied Hyperion-visible reads ~6x.
     {
-        constexpr uint32_t kDecryptSpan = 0x2000;
-        bool reported_rejection = false;
+        constexpr uint32_t kDecryptSpan = 0x1000;
         for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
-            if (g_shutdown.load()) return nullptr;
+            if ((off & 0xFF) == 0 && scan_aborted()) return nullptr;
             if ((off & 0x3FF) == 0 && progress) progress();
             uint64_t stored = 0;
             if (!read_sc(off, stored) || !stored) continue;
+            const uint64_t addr = script_context + off;
+            const uint32_t ka = static_cast<uint32_t>(addr);
+            const uint32_t kb = static_cast<uint32_t>(addr >> 32);
             const uint32_t e0 = static_cast<uint32_t>(stored);
             const uint32_t e1 = static_cast<uint32_t>(stored >> 32);
-            const uint64_t keyings[3] = {script_context + off, script_context, off};
-            for (int keying = 0; keying < 3; ++keying) {
-                const uint64_t key_addr = keyings[keying];
-                const uint32_t ka = static_cast<uint32_t>(key_addr);
-                const uint32_t kb = static_cast<uint32_t>(key_addr >> 32);
-                uint64_t plains[8];
-                plains[0] = (static_cast<uint64_t>(e1 - kb) << 32) | (e0 - ka);
-                plains[1] = (static_cast<uint64_t>(kb + e1) << 32) | (ka + e0);
-                plains[2] = (static_cast<uint64_t>(kb ^ e1) << 32) | (ka ^ e0);
-                plains[3] = (static_cast<uint64_t>(kb - e1) << 32) | (ka - e0);
-                plains[4] = stored - key_addr;
-                plains[5] = stored + key_addr;
-                plains[6] = stored ^ key_addr;
-                plains[7] = key_addr - stored;
-                if (keying > 0) {
-                    // Full-width variants only for slot keying (index 0);
-                    // per-half ops already cover the other keyings.
-                    for (int i = 4; i < 8; ++i) plains[i] = 0;
-                }
-                for (const uint64_t plain : plains) {
-                    if (plain < 0x10000 || plain == script_context + off) continue;
-                    if (!header_is_thread_state(plain) && !header_is_thread_state_alt(plain)) continue;
-                    auto* candidate = reinterpret_cast<lua_State*>(plain);
-                    const bool belongs = state_belongs_to_sc(candidate, script_context);
-                    if ((looks_like_lua_state(candidate) && (belongs || state_is_main_thread(candidate))) ||
-                        belongs || looks_like_lfdyn(candidate, script_context)) {
-                        return candidate;
-                    }
-                    if (!reported_rejection) {
-                        reported_rejection = true;
-                        emit("status", "",
-                             std::string("initializing: decrypt candidate rejected at slot +") +
-                                 std::to_string(off));
-                    }
-                }
+            const uint64_t plains[4] = {
+                (static_cast<uint64_t>(e1 - kb) << 32) | (e0 - ka),
+                (static_cast<uint64_t>(kb + e1) << 32) | (ka + e0),
+                (static_cast<uint64_t>(kb ^ e1) << 32) | (ka ^ e0),
+                (static_cast<uint64_t>(kb - e1) << 32) | (ka - e0),
+            };
+            for (const uint64_t plain : plains) {
+                if (lua_State* found = try_candidate(plain, "decrypt", off)) return found;
             }
         }
     }
-    // XOR-low decode (public getter decompilation: LODWORD = stored_low ^
-    // (uint32)slot, HIDWORD = stored_high ^ (uint32)slot — the low 32 bits
-    // of the slot address key BOTH halves, unlike per-half keying above) and
-    // the accessor-subobject variant (slot at holder+24, keyed by its own
-    // address). Validated by header + shared identity like the scan above.
+    // XOR-low32 decode (RbxStu PointerOffsetEncryption: low 32 bits of the
+    // slot address key both halves) + accessor subobjects (slot at +24).
     {
-        auto try_xorlow = [&](uint64_t slot_addr, uint64_t stored) -> lua_State* {
+        auto try_xorlow = [&](uint64_t slot_addr, uint64_t stored_value, const char* what, uint32_t off) -> lua_State* {
             const uint32_t key = static_cast<uint32_t>(slot_addr);
-            const uint64_t plain =
-                (static_cast<uint64_t>(static_cast<uint32_t>(stored >> 32) ^ key) << 32) |
-                (static_cast<uint32_t>(stored) ^ key);
-            if (plain < 0x10000 || plain == slot_addr) return nullptr;
-            if (!header_is_thread_state(plain) && !header_is_thread_state_alt(plain)) return nullptr;
-            auto* candidate = reinterpret_cast<lua_State*>(plain);
-            if (state_belongs_to_sc(candidate, script_context)) return candidate;
-            return nullptr;
+            const uint64_t plain = (static_cast<uint64_t>(static_cast<uint32_t>(stored_value >> 32) ^ key) << 32) |
+                                   (static_cast<uint32_t>(stored_value) ^ key);
+            return try_candidate(plain, what, off);
         };
         for (uint32_t off = 0; off + sizeof(uint64_t) <= 0x2000; off += 8) {
-            if (g_shutdown.load()) return nullptr;
+            if (scan_aborted()) return nullptr;
             uint64_t stored = 0;
             if (!read_sc(off, stored) || !stored) continue;
-            if (lua_State* found = try_xorlow(script_context + off, stored)) return found;
+            if (lua_State* found = try_xorlow(script_context + off, stored, "xorlow", off)) return found;
         }
-        // Accessor subobjects referenced from SC fields: encrypted slot at +24.
         for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+            if (scan_aborted()) return nullptr;
             uint64_t holder = 0;
-            if (!read_sc(off, holder) || !holder || holder == script_context) continue;
-            if (holder < 0x10000000000ull || holder >= 0x30000000000ull) continue;
+            if (!read_sc(off, holder) || !plausible_state_ptr(holder) || holder == script_context) continue;
             uint64_t stored = 0;
             if (!read_value(holder + 24, stored) || !stored) continue;
-            if (lua_State* found = try_xorlow(holder + 24, stored)) return found;
+            if (lua_State* found = try_xorlow(holder + 24, stored, "xorlow-accessor", off)) return found;
         }
     }
-    // NOTE: the former one-hop brute-force scan (every holder x 0x800
-    // inner fields) was REMOVED (protocol §5 bottleneck elimination):
-    // it never succeeded on 0.750, takes tens of seconds, and the warmup
-    // thread is reliably terminated during it (dialog freezes at the
-    // last heartbeat with no error). Discovery now relies on the
-    // deterministic paths above (profile slot, decrypt/xor-low scans,
-    // signature getter); if none validate, warmup retries fast attempts
-    // and fails cleanly at its deadline instead of wedging silently.
-    (void)progress;
     return nullptr;
 }
 
@@ -804,8 +885,11 @@ lua_State* call_get_lua_state_guarded(uint64_t script_context) {
     if (!g_config.get_lua_state) return nullptr;
     bool faulted = false;
     lua_State* state = exeki_call_get_lua_state_guarded(g_config.get_lua_state, script_context, &faulted);
-    if (faulted) return nullptr;
-    return looks_like_lua_state(state) ? state : nullptr;
+    if (faulted || !state) return nullptr;
+    uint8_t buf[kStateSnapshotSize];
+    const uint64_t addr = reinterpret_cast<uint64_t>(state);
+    if (!read_state_snapshot(addr, buf, sizeof(buf)) || !header_ok_snapshot(buf, sizeof(buf))) return nullptr;
+    return accept_candidate_snapshot(addr, buf, sizeof(buf), script_context);
 }
 uint64_t find_script_context() {
     if (g_config.task_scheduler && g_config.jobs_begin && g_config.jobs_end &&
@@ -892,16 +976,22 @@ bool sig_matches(const uint8_t* data, const SigPattern& pat) {
 }
 
 lua_State* try_signature_getters(uint64_t script_context, const std::function<void()>& progress) {
-    static bool reported_rejection = false;
+    bool& reported_rejection = g_sig_rejection_reported;
     const uint64_t base = g_config.target_base;
     if (!base) return nullptr;
     if (g_sigscan_tried) {
         for (const uint64_t fn : g_sigscan_hits) {
-            if (g_shutdown.load()) return nullptr;
+            if (scan_aborted()) return nullptr;
             bool faulted = false;
             lua_State* st = exeki_call_get_lua_state_guarded(fn, script_context, &faulted);
             if (faulted || !st) continue;
-            if (state_belongs_to_sc(st, script_context)) return st;
+            {
+                const uint64_t addr = reinterpret_cast<uint64_t>(st);
+                uint8_t snap[kStateSnapshotSize];
+                if (read_state_snapshot(addr, snap, sizeof(snap)) && header_ok_snapshot(snap, sizeof(snap))) {
+                    if (lua_State* accepted = accept_candidate_snapshot(addr, snap, sizeof(snap), script_context)) return accepted;
+                }
+            }
             if (!reported_rejection) {
                 reported_rejection = true;
                 emit("status", "",
@@ -949,26 +1039,31 @@ lua_State* try_signature_getters(uint64_t script_context, const std::function<vo
         uint64_t done = 0;
         uint32_t chunk_index = 0;
         while (done < text_size) {
-            if (g_shutdown.load()) return nullptr;
+            if (scan_aborted()) return nullptr;
             if ((++chunk_index & 15) == 0) {
                 std::this_thread::yield();
                 if (progress) progress();
             }
             const size_t want = static_cast<size_t>(std::min<uint64_t>(64 * 1024, text_size - done));
             const uint64_t chunk_addr = text_addr + done;
-            bool filled = read_block(chunk_addr, buffer.data(), want);
+            // Read one pattern-length past the chunk so a signature straddling
+            // the boundary is not missed; hits are only counted at i < want.
+            const size_t read_want = static_cast<size_t>(std::min<uint64_t>(
+                std::min(static_cast<uint64_t>(want) + pat.bytes.size(), text_size - done),
+                static_cast<uint64_t>(buffer.size())));
+            bool filled = read_block(chunk_addr, buffer.data(), read_want);
             if (!filled) {
                 // Page-wise fallback: zero-fill unreadable pages (masked
                 // compare cannot false-match across them in practice).
-                std::memset(buffer.data(), 0, want);
-                for (size_t page = 0; page < want; page += 0x1000) {
-                    const size_t page_len = std::min<size_t>(0x1000, want - page);
+                std::memset(buffer.data(), 0, read_want);
+                for (size_t page = 0; page < read_want; page += 0x1000) {
+                    const size_t page_len = std::min<size_t>(0x1000, read_want - page);
                     read_block(chunk_addr + page, buffer.data() + page, page_len);
                 }
                 filled = true;
             }
-            if (filled && want >= pat.bytes.size()) {
-                for (size_t i = 0; i + pat.bytes.size() <= want; ++i) {
+            if (filled && read_want >= pat.bytes.size()) {
+                for (size_t i = 0; i < want && i + pat.bytes.size() <= read_want; ++i) {
                     if (buffer[i] == pat.bytes[0] && sig_matches(buffer.data() + i, pat)) {
                         hits.push_back(chunk_addr + i);
                         if (hits.size() >= 16) break;
@@ -981,11 +1076,17 @@ lua_State* try_signature_getters(uint64_t script_context, const std::function<vo
         if (!hits.empty()) break;  // first pattern with hits wins
     }
     for (const uint64_t fn : hits) {
-        if (g_shutdown.load()) return nullptr;
+        if (scan_aborted()) return nullptr;
         bool faulted = false;
         lua_State* st = exeki_call_get_lua_state_guarded(fn, script_context, &faulted);
         if (faulted || !st) continue;
-        if (state_belongs_to_sc(st, script_context)) return st;
+        {
+            const uint64_t addr = reinterpret_cast<uint64_t>(st);
+            uint8_t snap[kStateSnapshotSize];
+            if (read_state_snapshot(addr, snap, sizeof(snap)) && header_ok_snapshot(snap, sizeof(snap))) {
+                if (lua_State* accepted = accept_candidate_snapshot(addr, snap, sizeof(snap), script_context)) return accepted;
+            }
+        }
         if (!reported_rejection) {
             reported_rejection = true;
             emit("status", "",
@@ -997,22 +1098,27 @@ lua_State* try_signature_getters(uint64_t script_context, const std::function<vo
 }
 
 lua_State* find_lua_state(uint64_t script_context, const std::function<void()>& progress) {
-    if (!script_context) return nullptr;
+    if (!script_context || scan_aborted()) return nullptr;
+    g_found_pump_compatible = false;
+    g_found_layout_diag.clear();
 
-    // 0) Signature-located client getter (guarded call, identity-validated).
-    if (lua_State* via_signature = try_signature_getters(script_context, progress)) return via_signature;
-
-    // 1) Read-only scan first (no client call). Rejects false positives via
-    //    strict lua_State + global->mainthread identity validation.
+    // 1) Read-only deterministic discovery first (profile slot, plaintext,
+    //    slot-keyed decrypt, xor-low). No client code is called on this
+    //    path, so it cannot hang inside a wrong getter or fault a frame.
     if (lua_State* scanned = scan_for_lua_state(script_context, progress)) return scanned;
 
-    // 2) Client getter, guarded. Only attempted when the profile supplies a
+    // 2) Signature-located client getter (guarded call, identity-validated).
+    //    Only reached when the read-only scan found nothing; the .text scan
+    //    itself is cached across attempts (g_sigscan_tried).
+    if (scan_aborted()) return nullptr;
+    if (lua_State* via_signature = try_signature_getters(script_context, progress)) return via_signature;
+
+    // 3) Client getter, guarded. Only attempted when the profile supplies a
     //    nonzero RVA; SEH contains faults from stale RVAs.
     if (g_config.require_bypass && readable(script_context + g_config.require_bypass, 1)) {
         *reinterpret_cast<volatile uint8_t*>(script_context + g_config.require_bypass) = 1;
     }
-    lua_State* state = call_get_lua_state_guarded(script_context);
-    return state;
+    return call_get_lua_state_guarded(script_context);
 }
 
 static std::wstring widen_utf8(const std::string& value) {
@@ -1416,6 +1522,11 @@ void warmup_loop() {
     const clock::time_point deadline = clock::now() + std::chrono::seconds(60);
 
     const clock::time_point started_at = clock::now();
+    // Internal deadline: every scan/getter loop checks scan_aborted(), so a
+    // slow attempt can no longer run past the 60s budget (the old code only
+    // checked the deadline between attempts, producing 145s hangs).
+    g_warmup_deadline = deadline;
+    g_warmup_deadline_set = true;
     clock::time_point last_heartbeat = started_at;
     int attempt = 0;
     emit("status", "", "initializing: locating ScriptContext/Lua state...");
@@ -1439,6 +1550,18 @@ void warmup_loop() {
             report_progress();
             lua_State* state = find_lua_state(script_context, report_progress);
             if (state) {
+                if (!g_found_pump_compatible) {
+                    // State found under a non-vendored layout (e.g. 0.750):
+                    // the vendored VM would read/write the wrong fields and
+                    // corrupt the client. Fail closed with the inferred
+                    // offsets instead — they are the header-port input.
+                    emit("status", "",
+                         std::string("error: located the Lua state (") + g_found_layout_diag +
+                             "), but the vendored VM headers describe the 0.749 layout, not this client. "
+                             "Refusing to schedule the pump on a mismatched layout (it would corrupt the client). "
+                             "Port vendor/luau VM/src/lstate.h + global_State/mainthread to the offsets above and reattach.");
+                    return;
+                }
                 emit("status", "", "initializing: scheduling Lua pump...");
 
                 g_root = state;
@@ -1520,6 +1643,10 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     // and the host appeared frozen mid-attach.
     g_sigscan_tried = false;
     g_sigscan_hits.clear();
+    g_sig_rejection_reported = false;
+    g_found_pump_compatible = false;
+    g_found_layout_diag.clear();
+    g_warmup_deadline_set = false;
     g_warmup_started = true;
     return true;
 }
