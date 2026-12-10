@@ -72,6 +72,10 @@ HostEmitter g_emitter;
 std::atomic<bool> g_ready{false};
 std::atomic<bool> g_shutdown{false};
 bool g_warmup_started = false;
+// Signature-scan cache: the .text scan runs once per warmup; later
+// attempts reuse cached hit RVAs instead of rescanning ~100MB.
+bool g_sigscan_tried = false;
+std::vector<uint64_t> g_sigscan_hits;
 lua_State* g_root = nullptr;
 
 struct RunState {
@@ -751,35 +755,15 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             if (lua_State* found = try_xorlow(holder + 24, stored)) return found;
         }
     }
-    uint32_t holder_index = 0;
-    for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
-        if (g_shutdown.load()) return nullptr;
-        if ((++holder_index & 63) == 0) {
-            std::this_thread::yield();
-            if (progress) progress();
-        }
-        uint64_t holder = 0;
-        if (!read_sc(off, holder) || !holder || holder == script_context) continue;
-        alignas(8) uint64_t holder_block[0x800 / sizeof(uint64_t)]{};
-        if (read_block(holder, holder_block, sizeof(holder_block))) {
-            for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
-                if (g_shutdown.load()) return nullptr;
-                const uint64_t direct = holder_block[inner / sizeof(uint64_t)];
-                if (!direct) continue;
-                auto* candidate = reinterpret_cast<lua_State*>(direct);
-                if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
-            }
-            continue;
-        }
-        if (!readable(holder, 8)) continue;
-        for (uint32_t inner = 0; inner + sizeof(uint64_t) <= 0x800; inner += 8) {
-            if (g_shutdown.load()) return nullptr;
-            uint64_t direct = 0;
-            if (!read_value(holder + inner, direct) || !direct) continue;
-            auto* candidate = reinterpret_cast<lua_State*>(direct);
-            if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
-        }
-    }
+    // NOTE: the former one-hop brute-force scan (every holder x 0x800
+    // inner fields) was REMOVED (protocol §5 bottleneck elimination):
+    // it never succeeded on 0.750, takes tens of seconds, and the warmup
+    // thread is reliably terminated during it (dialog freezes at the
+    // last heartbeat with no error). Discovery now relies on the
+    // deterministic paths above (profile slot, decrypt/xor-low scans,
+    // signature getter); if none validate, warmup retries fast attempts
+    // and fails cleanly at its deadline instead of wedging silently.
+    (void)progress;
     return nullptr;
 }
 
@@ -911,6 +895,23 @@ lua_State* try_signature_getters(uint64_t script_context, const std::function<vo
     static bool reported_rejection = false;
     const uint64_t base = g_config.target_base;
     if (!base) return nullptr;
+    if (g_sigscan_tried) {
+        for (const uint64_t fn : g_sigscan_hits) {
+            if (g_shutdown.load()) return nullptr;
+            bool faulted = false;
+            lua_State* st = exeki_call_get_lua_state_guarded(fn, script_context, &faulted);
+            if (faulted || !st) continue;
+            if (state_belongs_to_sc(st, script_context)) return st;
+            if (!reported_rejection) {
+                reported_rejection = true;
+                emit("status", "",
+                     std::string("initializing: signature getter candidate rejected at RVA ") +
+                         std::to_string(fn - base));
+            }
+        }
+        return nullptr;
+    }
+    g_sigscan_tried = true;
     uint32_t e_lfanew = 0;
     if (!read_value(base + 0x3C, e_lfanew)) return nullptr;
     const uint64_t nt = base + e_lfanew;
@@ -941,7 +942,8 @@ lua_State* try_signature_getters(uint64_t script_context, const std::function<vo
             "90 83 F8 03 7C ?? 48 8D ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ??"),
     };
     std::vector<uint8_t> buffer(64 * 1024 + 256);
-    std::vector<uint64_t> hits;
+    std::vector<uint64_t>& hits = g_sigscan_hits;
+    hits.clear();
     for (const SigPattern& pat : patterns) {
         if (pat.bytes.size() < 8) continue;
         uint64_t done = 0;
@@ -1516,6 +1518,8 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     // (see HostRunWarmup). Running it inline here blocked the pipe service
     // loop for up to 60s, so a detach click during attach was never read
     // and the host appeared frozen mid-attach.
+    g_sigscan_tried = false;
+    g_sigscan_hits.clear();
     g_warmup_started = true;
     return true;
 }

@@ -124,6 +124,22 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   read-only), then header port (D-009) from its dumps. Vtable trial
   removed in `4b2c797` — do not reintroduce without screening.
 
+### D-011 — Remove brute-force one-hop scan; cache signature scan
+- Issue: warmup thread reliably terminated during the one-hop scan
+  (dialog frozen at last heartbeat, no error — observed every attach
+  on 0.750, e.g. PID 28340/21480/12428). Signature scan also repeated
+  a ~100MB .text scan on *every* warmup attempt.
+- Decision (protocol §5 bottleneck elimination): delete the one-hop
+  brute-force section entirely (never succeeded on 0.750); cache
+  signature-scan hits per warmup (`g_sigscan_tried`/`g_sigscan_hits`,
+  reset in `HostInitialize`). Discovery now: profile slot → signature
+  getter (cached) → decrypt/xor-low scans → plain direct loop →
+  profile getter. Failed discovery cycles fast attempts and fails
+  cleanly at the 60s deadline instead of wedging silently.
+- Validation: pending CI + next live attach (expect attempt heartbeats
+  advancing 1,2,3… or a clean deadline error — never a frozen attempt 1).
+- Status: implemented, awaiting CI + live test.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
