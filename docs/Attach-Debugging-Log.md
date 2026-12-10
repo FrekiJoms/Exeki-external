@@ -400,3 +400,35 @@ the ExtraSpace pointer shifted/encrypted. Rerun in-game with the
 combined-shift pass (`occ-Y`, Y in [-0x40..0x80]) once Roblox is
 relaunched in a game; that pins both the ExtraSpace layout and, via
 the thread candidates, the true `lua_State` permutation.
+
+### 8.6 Census completed in-game (PID 9656) + validator corrections
+
+Full census on PID 9656 (in-game; 26715 SC refs, 2454 MB heap scanned):
+
+- Top Shared `0x20b23ae7240`, **2629 refs**; Shared-field occurrences
+  are pool-strided: occ diffs are multiples of **0xC0** → ExtraSpace
+  pool stride in 0.750 is **192 bytes** (payload `kExtraSpaceSize`
+  updated 0xB0 → 0xC0).
+- ExtraSpace context dumps: `shared@+0x18` ✓ (dominant stored-pointer
+  shift Y=24=0x18 in-game; the earlier zero-hit pass was menu-only),
+  constant fields at `occ-0x10` (== Shared+0x18), `occ+8`, `occ+40`,
+  `occ+96=3`. `shared.scriptContext@+0x28` ✓.
+- Thread candidates storing the ExtraSpace base: dominant
+  `(Y=0x18, uoff=0x60)` 1204 + `(Y=0x18, uoff=0x68)` 597 — the same
+  objects at two base shifts 8 bytes apart. Group analysis
+  (uoff=0x60 base): heap fields +0x20..+0x50 per-thread, +0x58 const 0,
+  stored ExtraSpace at +0x60, **+0x68 few-unique pointers (8 values —
+  global-like)**, +0x70 const 0, +0x78 packed small ints. Shifted by
+  −8 this matches the §2.8 family exactly (`ExtraSpace@+0x68`,
+  `tt@+8`, heap ptrs +0x28..+0x58, global-like field at +0x70), and
+  `global@0x70` agrees with the Vexor dump. True base is therefore
+  most likely the −8 shift (standard `next`-header `tt@+8`).
+- **`ci@0x78` is not a pointer** in true candidates (const 0 / packed
+  ints), contradicting the Vexor label — payload `layout_0750_ok` no
+  longer anchors the CallInfo bracket (or the plausibility gate) on
+  +0x78; it accepts any bracket triple among snapshot qwords.
+- Focused inline-dump pass did not complete: PID 9656 churned/exited
+  mid-work (process restarts every few minutes). `tools/census_ownership.py`
+  (auto-top-Shared + inline dumps) is ready for the next stable
+  in-game session to confirm the −8 shift via the mainthread backlink
+  (`global@0x70 -> mainthread@+0x3E8 == candidate` expected).

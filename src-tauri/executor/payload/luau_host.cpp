@@ -38,7 +38,7 @@ constexpr size_t kMaxSource = 1024 * 1024;
 constexpr size_t kMaxOutput = 1024 * 1024;
 constexpr size_t kMaxEvents = 2'000;
 constexpr size_t kMaxPending = 8;
-constexpr size_t kExtraSpaceSize = 0xB0;
+constexpr size_t kExtraSpaceSize = 0xC0;  // 0750 ExtraSpace pool stride (census PID 9656); was 0xB0 (0.749)
 
 uintptr_t kMaxCapabilities = static_cast<uintptr_t>(~uintptr_t{0});
 
@@ -679,9 +679,13 @@ bool lfdyn_layout_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t sc
 
 bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t script_context) {
     if (size < 0x80 || !header_ok_snapshot(buf, size)) return false;
-    uint64_t global = 0, ci = 0;
-    if (!snapshot_qword(buf, size, 0x70, global) || !snapshot_qword(buf, size, 0x78, ci)) return false;
-    if (!plausible_state_ptr(global) || !plausible_state_ptr(ci)) return false;
+    uint64_t global = 0;
+    if (!snapshot_qword(buf, size, 0x70, global)) return false;
+    if (!plausible_state_ptr(global)) return false;
+    // Vexor lists ci@0x78, but census samples (PID 9656) show +0x78 is a
+    // packed-small-int field (const 0 in thread candidates), so do not
+    // anchor on it: accept any CallInfo bracket (base_ci <= ci <= end_ci,
+    // (ci-base_ci)%48==0) among the snapshot qwords.
     struct Qv { uint32_t off; uint64_t v; };
     Qv qs[24];
     size_t nq = 0;
@@ -692,17 +696,18 @@ bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t scr
     }
     bool ci_ok = false;
     uint32_t ci_base_off = 0, ci_end_off = 0;
-    for (size_t i = 0; i < nq && !ci_ok; ++i) {
-        if (qs[i].v > ci || ci - qs[i].v > 16ull * 1024 * 1024 || (ci - qs[i].v) % 48 != 0) continue;
-        for (size_t j = 0; j < nq; ++j) {
-            if (qs[j].v >= ci && qs[j].v - qs[i].v <= 16ull * 1024 * 1024) {
-                ci_ok = true;
-                ci_base_off = qs[i].off;
-                ci_end_off = qs[j].off;
-                break;
+    for (size_t i = 0; i < nq && !ci_ok; ++i)
+        for (size_t j = 0; j < nq && !ci_ok; ++j) {
+            if (qs[j].v < qs[i].v || qs[j].v - qs[i].v > 16ull * 1024 * 1024 || (qs[j].v - qs[i].v) % 48 != 0) continue;
+            for (size_t k = 0; k < nq; ++k) {
+                if (qs[k].v >= qs[j].v && qs[k].v - qs[i].v <= 16ull * 1024 * 1024) {
+                    ci_ok = true;
+                    ci_base_off = qs[i].off;
+                    ci_end_off = qs[k].off;
+                    break;
+                }
             }
         }
-    }
     if (!ci_ok) return false;
     bool stack_ok = false;
     uint32_t quad[4] = {0, 0, 0, 0};
@@ -722,7 +727,7 @@ bool layout_0750_ok(const uint8_t* buf, size_t size, uint64_t base, uint64_t scr
     if (!find_mainthread_slot(global, base, mt_off)) return false;
     uint32_t uoff = 0, soff = 0;
     if (!belongs_from_snapshot(buf, size, script_context, &uoff, &soff)) return false;
-    g_found_layout_diag = "0.750 layout: global@0x70 ci@0x78 mainthread@global+" + hex_off(mt_off) +
+    g_found_layout_diag = "0.750 layout: global@0x70 mainthread@global+" + hex_off(mt_off) +
                           " userdata@" + hex_off(uoff) + " shared.ScriptContext@" + hex_off(soff) +
                           " stack@" + hex_off(quad[0]) + " base@" + hex_off(quad[1]) +
                           " top@" + hex_off(quad[2]) + " stack_last@" + hex_off(quad[3]) +
