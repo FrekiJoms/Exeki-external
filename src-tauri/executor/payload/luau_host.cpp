@@ -735,7 +735,7 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             if (state_belongs_to_sc(candidate, script_context)) return candidate;
             return nullptr;
         };
-        for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
+        for (uint32_t off = 0; off + sizeof(uint64_t) <= 0x2000; off += 8) {
             if (g_shutdown.load()) return nullptr;
             uint64_t stored = 0;
             if (!read_sc(off, stored) || !stored) continue;
