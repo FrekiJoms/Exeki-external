@@ -718,6 +718,39 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             }
         }
     }
+    // XOR-low decode (public getter decompilation: LODWORD = stored_low ^
+    // (uint32)slot, HIDWORD = stored_high ^ (uint32)slot — the low 32 bits
+    // of the slot address key BOTH halves, unlike per-half keying above) and
+    // the accessor-subobject variant (slot at holder+24, keyed by its own
+    // address). Validated by header + shared identity like the scan above.
+    {
+        auto try_xorlow = [&](uint64_t slot_addr, uint64_t stored) -> lua_State* {
+            const uint32_t key = static_cast<uint32_t>(slot_addr);
+            const uint64_t plain =
+                (static_cast<uint64_t>(static_cast<uint32_t>(stored >> 32) ^ key) << 32) |
+                (static_cast<uint32_t>(stored) ^ key);
+            if (plain < 0x10000 || plain == slot_addr) return nullptr;
+            if (!header_is_thread_state(plain) && !header_is_thread_state_alt(plain)) return nullptr;
+            auto* candidate = reinterpret_cast<lua_State*>(plain);
+            if (state_belongs_to_sc(candidate, script_context)) return candidate;
+            return nullptr;
+        };
+        for (uint32_t off = 0; off + sizeof(uint64_t) <= kDecryptSpan; off += 8) {
+            if (g_shutdown.load()) return nullptr;
+            uint64_t stored = 0;
+            if (!read_sc(off, stored) || !stored) continue;
+            if (lua_State* found = try_xorlow(script_context + off, stored)) return found;
+        }
+        // Accessor subobjects referenced from SC fields: encrypted slot at +24.
+        for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
+            uint64_t holder = 0;
+            if (!read_sc(off, holder) || !holder || holder == script_context) continue;
+            if (holder < 0x10000000000ull || holder >= 0x30000000000ull) continue;
+            uint64_t stored = 0;
+            if (!read_value(holder + 24, stored) || !stored) continue;
+            if (lua_State* found = try_xorlow(holder + 24, stored)) return found;
+        }
+    }
     uint32_t holder_index = 0;
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (g_shutdown.load()) return nullptr;
@@ -824,28 +857,129 @@ uint64_t find_script_context() {
     // Fallback that survives scheduler/job layout changes across updates.
     return find_script_context_via_fake_datamodel();
 }
-// Trial ScriptContext vtable slots through the VEH-guarded getter call.
-// ScriptContext::getGlobalState (the client function executors call to
-// obtain the main lua_State) may occupy a vtable slot on this client.
-// Only a result that provably belongs to this ScriptContext (shared
-// identity chain) is accepted; faults from wrong slots are contained by
-// the VEH and simply yield nullptr. Runs BEFORE the brute-force scan so
-// discovery completes in milliseconds when it works.
-lua_State* try_vtable_getters(uint64_t script_context) {
+// Locate the client ScriptContext::getGlobalState getter by byte
+// signature in the target image's .text, then call it through the
+// VEH-guarded wrapper and keep only a result that provably belongs to
+// this ScriptContext. Patterns are the public client/Studio signatures
+// for the same function (zzhub patterns dump; RbxStu). This runs before
+// any brute-force scan: when it hits, discovery is O(1) and fast.
+struct SigPattern {
+    std::vector<uint8_t> bytes;
+    std::vector<bool> mask;  // true = byte must match
+};
+
+SigPattern parse_sig_pattern(const char* text) {
+    SigPattern pat;
+    const char* cursor = text;
+    while (*cursor) {
+        while (*cursor == ' ') ++cursor;
+        if (!*cursor) break;
+        char token[8]{};
+        int len = 0;
+        while (cursor[len] && cursor[len] != ' ' && len < 7) {
+            token[len] = cursor[len];
+            ++len;
+        }
+        token[len] = '\0';
+        cursor += len;
+        if (token[0] == '?' && token[1] == '\0') {
+            pat.bytes.push_back(0);
+            pat.mask.push_back(false);
+        } else if (token[0] == '?' && token[1] == '?' && token[2] == '\0') {
+            pat.bytes.push_back(0);
+            pat.mask.push_back(false);
+        } else {
+            auto hexval = [](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                return static_cast<uint8_t>((c | 32) - 'a' + 10);
+            };
+            pat.bytes.push_back(static_cast<uint8_t>(hexval(token[0]) * 16 + hexval(token[1])));
+            pat.mask.push_back(true);
+        }
+    }
+    return pat;
+}
+
+bool sig_matches(const uint8_t* data, const SigPattern& pat) {
+    for (size_t i = 0; i < pat.bytes.size(); ++i) {
+        if (pat.mask[i] && data[i] != pat.bytes[i]) return false;
+    }
+    return true;
+}
+
+lua_State* try_signature_getters(uint64_t script_context, const std::function<void()>& progress) {
     static bool reported_rejection = false;
-    uint64_t vtable = 0;
-    if (!read_value(script_context, vtable) || !vtable) return nullptr;
-    for (uint32_t slot = 0; slot < 64; ++slot) {
+    const uint64_t base = g_config.target_base;
+    if (!base) return nullptr;
+    uint32_t e_lfanew = 0;
+    if (!read_value(base + 0x3C, e_lfanew)) return nullptr;
+    const uint64_t nt = base + e_lfanew;
+    uint32_t sig = 0;
+    uint16_t nsec = 0, opt_size = 0;
+    if (!read_value(nt, sig) || sig != 0x4550 || !read_value(nt + 6, nsec) ||
+        !read_value(nt + 20, opt_size)) return nullptr;
+    uint64_t text_addr = 0, text_size = 0;
+    const uint64_t sections = nt + 24 + opt_size;
+    for (uint16_t i = 0; i < nsec; ++i) {
+        const uint64_t sec = sections + i * 40;
+        char name[9]{};
+        if (!read_block(sec, name, 8)) continue;
+        if (std::memcmp(name, ".text\0\0\0", 8) != 0) continue;
+        uint32_t vsize = 0, vaddr = 0;
+        if (!read_value(sec + 8, vsize) || !read_value(sec + 12, vaddr)) continue;
+        text_addr = base + vaddr;
+        text_size = vsize;
+        break;
+    }
+    if (!text_addr || !text_size) return nullptr;
+    const SigPattern patterns[2] = {
+        parse_sig_pattern(
+            "48 83 EC ?? 48 85 C9 CC CC E8 ?? ?? ?? ?? 48 8B 40 ?? 48 8B 40 ?? 48 83 C4 ?? C3 33 C0 "
+            "48 8B 40 ?? 48 8B 40 ?? 48 83 C4 ?? C3 CC CC CC CC CC CC 40 53"),
+        parse_sig_pattern(
+            "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 20 49 8B F8 48 8B F2 48 8B D9 8B 81 ?? ?? ?? ?? "
+            "90 83 F8 03 7C ?? 48 8D ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ??"),
+    };
+    std::vector<uint8_t> buffer(64 * 1024 + 256);
+    std::vector<uint64_t> hits;
+    for (const SigPattern& pat : patterns) {
+        if (pat.bytes.size() < 8) continue;
+        uint64_t done = 0;
+        uint32_t chunk_index = 0;
+        while (done < text_size) {
+            if (g_shutdown.load()) return nullptr;
+            if ((++chunk_index & 15) == 0) {
+                std::this_thread::yield();
+                if (progress) progress();
+            }
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(64 * 1024, text_size - done));
+            const uint64_t chunk_addr = text_addr + done;
+            bool filled = read_block(chunk_addr, buffer.data(), want);
+            if (!filled) {
+                // Page-wise fallback: zero-fill unreadable pages (masked
+                // compare cannot false-match across them in practice).
+                std::memset(buffer.data(), 0, want);
+                for (size_t page = 0; page < want; page += 0x1000) {
+                    const size_t page_len = std::min<size_t>(0x1000, want - page);
+                    read_block(chunk_addr + page, buffer.data() + page, page_len);
+                }
+                filled = true;
+            }
+            if (filled && want >= pat.bytes.size()) {
+                for (size_t i = 0; i + pat.bytes.size() <= want; ++i) {
+                    if (buffer[i] == pat.bytes[0] && sig_matches(buffer.data() + i, pat)) {
+                        hits.push_back(chunk_addr + i);
+                        if (hits.size() >= 16) break;
+                    }
+                }
+            }
+            if (hits.size() >= 16) break;
+            done += want;
+        }
+        if (!hits.empty()) break;  // first pattern with hits wins
+    }
+    for (const uint64_t fn : hits) {
         if (g_shutdown.load()) return nullptr;
-        uint64_t fn = 0;
-        if (!read_value(vtable + slot * sizeof(uint64_t), fn) || !fn) continue;
-        if (!readable(fn, 16)) continue;
-        uint32_t head = 0;
-        if (!read_value(fn, head)) continue;
-        const uint32_t low3 = head & 0xFFFFFF;
-        // Skip trivial ret stubs: xor eax,eax; ret (33 C0 C3) / mov eax,0; ret
-        // is 32 C0 C3 in LE bytes => low3 0xC3C032; plain ret variants C2/C3.
-        if (low3 == 0xC3C032 || low3 == 0xC3C033 || (head & 0xFFFF) == 0x00C2) continue;
         bool faulted = false;
         lua_State* st = exeki_call_get_lua_state_guarded(fn, script_context, &faulted);
         if (faulted || !st) continue;
@@ -853,8 +987,8 @@ lua_State* try_vtable_getters(uint64_t script_context) {
         if (!reported_rejection) {
             reported_rejection = true;
             emit("status", "",
-                 std::string("initializing: vtable getter candidate rejected at slot ") +
-                     std::to_string(slot));
+                 std::string("initializing: signature getter candidate rejected at RVA ") +
+                     std::to_string(fn - base));
         }
     }
     return nullptr;
@@ -863,8 +997,8 @@ lua_State* try_vtable_getters(uint64_t script_context) {
 lua_State* find_lua_state(uint64_t script_context, const std::function<void()>& progress) {
     if (!script_context) return nullptr;
 
-    // 0) Vtable getter trial (guarded calls, identity-validated).
-    if (lua_State* via_vtable = try_vtable_getters(script_context)) return via_vtable;
+    // 0) Signature-located client getter (guarded call, identity-validated).
+    if (lua_State* via_signature = try_signature_getters(script_context, progress)) return via_signature;
 
     // 1) Read-only scan first (no client call). Rejects false positives via
     //    strict lua_State + global->mainthread identity validation.
