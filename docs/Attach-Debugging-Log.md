@@ -260,3 +260,11 @@ Build state: CI green on `022f7df` (run 48350486614), artifact
 - Roblox exited again during probing (user-closed / single-instance
   handoff). Next session must start from a stable **in-game** PID;
   re-derive SC/base per process (ASLR) before probing.
+- **Payload lfdyn-layout acceptance added:** `looks_like_lfdyn` (tt@+0,
+  status@+3 ≤ 6, stack/CI ranges with `sizeof(CallInfo)=48`,
+  `global.mainthread@+0x2E8` byte0 check, generalized shared identity
+  incl. `userdata@0x80`) wired into decrypt + plain scan acceptance, plus
+  `tt@+0` alt-header. If lfdyn's layout matches 0.750, discovery now
+  succeeds without external probing; vendored-header offset updates in
+  `lstate.h`/`luau_host.cpp` are still required before `schedule_pump`
+  can safely touch the state (next step once a state validates live).

@@ -560,7 +560,7 @@ bool state_belongs_to_sc(lua_State* L, uint64_t script_context) {
     // version across public dumps (0x10/0x78 userdata; 0x28/0x10 shared
     // scriptContext). Try the documented variants; the chain must end
     // exactly at this ScriptContext, so false positives are negligible.
-    const uint32_t userdata_offsets[] = {0x10, 0x78, 0x48, 0x28};
+    const uint32_t userdata_offsets[] = {0x10, 0x80, 0x78, 0x48, 0x28};
     const uint32_t shared_sc_offsets[] = {0x28, 0x10, 0x18, 0x20, 0x30};
     for (const uint32_t uoff : userdata_offsets) {
         uint64_t userdata = 0, shared = 0;
@@ -577,9 +577,45 @@ bool state_belongs_to_sc(lua_State* L, uint64_t script_context) {
 // Standard-Luau header variant (tt at +8 instead of the vendored +1), in
 // case a client update restructured lua_State's GC header.
 bool header_is_thread_state_alt(uint64_t candidate) {
+    uint32_t header = 0;
+    if (read_value(candidate, header) && (header & 0xFF) == static_cast<uint32_t>(LUA_TTHREAD)) {
+        return true;
+    }
     uint16_t tt = 0;
     if (!read_value(candidate + 8, tt)) return false;
     return tt == static_cast<uint16_t>(LUA_TTHREAD);
+}
+
+// lfdyn-layout validation (their current lua_State/global_State offsets):
+// tt@+0, status@+3, ci@0x08, stack_last@0x10, global@0x18, top@0x20,
+// base@0x28, stack@0x30, gt@0x68, end_ci@0x70, base_ci@0x78,
+// userdata@0x80; global.mainthread@+0x2E8 with byte0 == LUA_TTHREAD.
+// Mirrors Scheduler::Helpers::ValidState from lfdyn/RobloxExecutor.
+bool looks_like_lfdyn(lua_State* L, uint64_t script_context) {
+    if (!L) return false;
+    const uint64_t base = reinterpret_cast<uint64_t>(L);
+    if (!readable(base, 0x88)) return false;
+    uint8_t tt = 0, status = 0;
+    if (!read_value(base, tt) || tt != LUA_TTHREAD) return false;
+    if (!read_value(base + 3, status) || status > 6) return false;
+    uint64_t global = 0, userdata = 0, gt = 0;
+    uint64_t stack = 0, stack_last = 0, top = 0, stack_base = 0;
+    uint64_t ci = 0, base_ci = 0, end_ci = 0;
+    if (!read_value(base + 0x18, global) || !read_value(base + 0x80, userdata) ||
+        !read_value(base + 0x68, gt) || !global || !userdata || !gt) return false;
+    if (!read_value(base + 0x30, stack) || !read_value(base + 0x10, stack_last) ||
+        !read_value(base + 0x20, top) || !read_value(base + 0x28, stack_base) ||
+        !read_value(base + 0x08, ci) || !read_value(base + 0x78, base_ci) ||
+        !read_value(base + 0x70, end_ci)) return false;
+    if (!stack || stack_last < stack || stack_last - stack > 64ull * 1024 * 1024 ||
+        stack_base < stack || top < stack_base || top > stack_last) return false;
+    if (!base_ci || ci < base_ci || end_ci < ci || end_ci - base_ci > 16ull * 1024 * 1024 ||
+        (ci - base_ci) % 48 != 0) return false;
+    if (!state_belongs_to_sc(L, script_context)) return false;
+    uint64_t mainthread = 0;
+    if (!read_value(global + 0x2E8, mainthread) || !mainthread) return false;
+    uint8_t main_tt = 0;
+    return read_value(mainthread, main_tt) && main_tt == LUA_TTHREAD;
 }
 
 bool state_is_main_thread(lua_State* L) {
@@ -625,7 +661,8 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
         uint64_t direct = 0;
         if (!read_sc(off, direct) || !direct) continue;
         auto* candidate = reinterpret_cast<lua_State*>(direct);
-        if (header_is_thread_state(direct) && looks_like_lua_state(candidate)) return candidate;
+        if ((header_is_thread_state(direct) || header_is_thread_state_alt(direct)) &&
+            (looks_like_lua_state(candidate) || looks_like_lfdyn(candidate, script_context))) return candidate;
     }
     // Encrypted-slot scan (how current executors find the state on newer
     // clients): the lua_State pointer inside ScriptContext is stored
@@ -668,7 +705,7 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
                     auto* candidate = reinterpret_cast<lua_State*>(plain);
                     const bool belongs = state_belongs_to_sc(candidate, script_context);
                     if ((looks_like_lua_state(candidate) && (belongs || state_is_main_thread(candidate))) ||
-                        belongs) {
+                        belongs || looks_like_lfdyn(candidate, script_context)) {
                         return candidate;
                     }
                     if (!reported_rejection) {
