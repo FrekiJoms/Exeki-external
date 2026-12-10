@@ -100,6 +100,30 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   0.749 runtime support (profile already gates by exact client version).
 - Status: blocked on live layout derivation (see NEXT_ACTIONS).
 
+### D-010 — Live derivation attempts on 0.750 (2026-12-10, negative results)
+
+- Signature scans (zzhub client pattern, RbxStu V2/V4 patterns) over live
+  `.text`: **0 hits** after fixing an 8MB-chunk partial-read flaw that
+  invalidated earlier scans (reads now 64KB + partial-return handling).
+  Patterns are for other builds; do not retry without new patterns.
+- Facet-cmp hunt (`cmp eax,3` prefilter → 710 candidates, disasm scoring):
+  top windows are false positives (xorps noise); getter not identified.
+- lfdyn-layout chain probe (their `ValidState` port, `userdata@0x80`):
+  0 valid states on menu PID 11788. In-game runs were interrupted by
+  process exits before completion — rerun in-game before concluding
+  layout mismatch.
+- SC plaintext slots `+0x768/+0x770` point to the same object in every
+  process; dumped once: a **TString** (URL string), not `lua_State`.
+  Closed lead.
+- Decrypt matrix (per-half/full/xor-low × slot/base/off/zero/module/
+  vtable keys, generalized belongs): 0 validated hits in-game and menu.
+- Slot +4600 / +5216 / +80 rejection diagnostics confirmed working;
+  those candidates are false positives (no ownership chain).
+- Decision: stop blind scanning (protocol §5). Next session: ONE
+  in-game, user-present run of `tools/probe_0750_layout.py` (fast,
+  read-only), then header port (D-009) from its dumps. Vtable trial
+  removed in `4b2c797` — do not reintroduce without screening.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
