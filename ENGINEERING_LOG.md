@@ -1,0 +1,110 @@
+# Engineering Log
+
+Decision record. Detailed evidence lives in `docs/Attach-Debugging-Log.md`.
+Read this + `RECURRING_ISSUES.md` + `PROJECT_HEALTH.md` + `NEXT_ACTIONS.md`
+before every development session. Update after every meaningful change.
+
+## How to use
+
+One row per meaningful change: issue → decision → modification →
+validation → side effects → status. Never repeat a failed approach
+without new evidence or a documented strategy change.
+
+## Accepted protocol (2026-12-10)
+
+Adopted the Autonomous Engineering Reasoning & Continuous Reassessment
+Protocol (observe → investigate → hypothesis → validate → plan →
+implement → post-edit reassessment). Persistent memory files created:
+this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
+
+## Decisions
+
+### D-001 — Async Tauri commands + cancellable attach session
+- Issue: UI froze on attach/detach (sync commands on main thread).
+- Decision: `spawn_blocking` workers; session registered before injection
+  with cancel flag; optimistic frontend detach.
+- Validation: CI green; user confirmed detach instant mid-attach.
+- Status: resolved.
+
+### D-002 — Payload warmup on separate timer worker
+- Issue: inline 60s warmup blocked pipe reads; detach never processed.
+- Decision: `HostInitialize` quick-validate only; `HostRunWarmup` on its
+  own timer-queue worker; service loop reads commands immediately.
+- Validation: heartbeats + detach during warmup work live.
+- Status: resolved.
+
+### D-003 — Reader prefix-match for `initializing:` statuses
+- Issue: all warmup progress dropped (exact-match bug).
+- Decision: prefix-match, surface payload text as dialog detail.
+- Status: resolved.
+
+### D-004 — Timer-queue publication ordering
+- Issue: warmup never started when service callback copied context before
+  `timer_queue` was stored (fallback raw thread killed by Hyperion).
+- Decision: publish queue before creating due-immediate timer; fresh
+  queue fallback in service loop.
+- Validation: warmup entry logs present after fix.
+- Status: resolved.
+
+### D-005 — Overlapped bounded pipe writes; drop redundant reconnect
+- Issue: both-directions pipe wedge after hellos (threads frozen in
+  `NtWriteFile`, opposite ends in `NtReadFile`, buffers ~empty).
+- Decision: overlapped I/O + 1s write timeout (drop event, never wedge
+  thread); remove redundant `ConnectNamedPipe`+hello on connected pipe.
+- Validation: heartbeats flow live (`emit status ok=1` every ~2s).
+- Status: resolved.
+
+### D-006 — Fast scan: region cache + bulk snapshots + in-scan progress
+- Issue: per-candidate `VirtualQuery` (~80k/attempt) made attempts take
+  tens of seconds; heartbeats only between attempts looked frozen.
+- Decision: last-region cache in `readable()`, bulk block reads, header
+  prefilter, progress callback inside scan loops, yields, dialog
+  elapsed timer.
+- Validation: heartbeats advance during attempt 1 live.
+- Status: resolved (performance), discovery correctness separate (D-008).
+
+### D-007 — Encrypted-slot decrypt scan (executor-standard)
+- Issue: `lua_State*` in ScriptContext is obfuscated on current clients;
+  plain scans find only ciphertext.
+- Decision: scan slots with add/sub/xor/reverse-sub ops keyed by slot
+  address / SC base / offset (per-half + full-width), validate by header
+  + shared-identity chain. Later added xor-low variant
+  (`stored ^ (uint32)slot` both halves, from public getter decompile)
+  and accessor-subobject (`holder+24`) variant.
+- Validation: live probes found **no** validating candidate under tested
+  ops/keyings on 0.750 → encryption scheme/layout differ; see
+  RECURRING_ISSUES R-01. Infrastructure retained (cheap, runs first).
+- Status: open — needs exact 0.750 scheme.
+
+### D-008 — Signature-scan client getter (replaces vtable trial)
+- Issue: brute scans get the warmup thread terminated within ~2–10s
+  (external termination while executing mapped payload code).
+- Decision: locate `ScriptContext::getGlobalState` by byte signature in
+  payload (zzhub client pattern + RbxStu V4 pattern), call via existing
+  VEH-guarded getter, accept only identity-validated results. Vtable
+  trial (previous commit) removed: calling 64 unknown slots wedged the
+  thread (slot 0 returned non-state; later slots hang/kill risk).
+- Validation: pending live test on 0.750 (CI green expected; pattern
+  match on this client unconfirmed — Studio pattern already missed).
+- Status: open — awaiting in-game live test.
+
+### D-009 — Per-version header port (planned, not yet implemented)
+- Issue: vendored Luau headers pinned to 0.749 layout; client 0.750
+  layout differs (candidates match neither vendored nor lfdyn at any
+  shift tested). `schedule_pump` uses vendored struct accesses on the
+  client `lua_State` — wrong layout = memory corruption/crash risk even
+  if discovery succeeds.
+- Decision (planned): port vendored headers (`lstate.h`, `lobject.h`
+  CommonHeader, `lua.h` RobloxExtraSpace, `global_State`, `CallInfo`)
+  to the confirmed 0.750 layout once derived live; accept dropping
+  0.749 runtime support (profile already gates by exact client version).
+- Status: blocked on live layout derivation (see NEXT_ACTIONS).
+
+## Validation baseline
+
+- CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
+  `198e6a8`, `fe6abf6`, `7560b84`. `4b2c797` failed C2065 (scope bug,
+  fixed in `71c5bd0`); `48555849776` (71c5bd0) result pending at time
+  of writing.
+- No local MSVC/CMake/Rust toolchain; CI is the compile check.
+  Node available locally; frontend also builds in CI.
