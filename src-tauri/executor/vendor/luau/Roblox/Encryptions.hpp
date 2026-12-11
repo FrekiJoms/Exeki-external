@@ -2,14 +2,14 @@
 
 #include <Roblox/EncryptionsHelper.hpp>
 
-#define PROTO_LINEINFO_ENC VMValue2
-#define PROTO_ABSLINEINFO_ENC VMValue3
-#define PROTO_LOCVARS_ENC VMValue4
+#define PROTO_LINEINFO_ENC VMValue1
+#define PROTO_ABSLINEINFO_ENC VMValue1
+#define PROTO_LOCVARS_ENC VMValue2
 #define PROTO_UPVALUES_ENC VMValue3
-#define PROTO_SOURCE_ENC VMValue4
+#define PROTO_SOURCE_ENC VMValue2
 
-#define PROTO_DEBUGINSN_ENC VMValue2
-#define PROTO_DEBUGNAME_ENC VMValue1
+#define PROTO_DEBUGINSN_ENC VMValue4
+#define PROTO_DEBUGNAME_ENC VMValue4
 #define PROTO_TYPEINFO_ENC VMValue2
 #define PROTO_USERDATA_ENC VMValue3
 

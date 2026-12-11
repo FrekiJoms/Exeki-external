@@ -432,6 +432,29 @@ C-function lightuserdata keys confirm). `lobject.h` LuaTable ported
 our chunk (e.g. a permuted Proto) are also captured to
 `exeki-fault.log`.
 
+### 8.11 Load-stage fault -> Proto port (PID 13548 census)
+
+Next fault: `stage=load`, RIP RVA `0x1E737` (anchor/configure/sandbox
+all ok). Heap census via stack closures (Closure layout unchanged:
+env@+0x10, Proto*@+0x18) identified live Protos (pool stride 0xF0) and
+VMValue decode matrix per field: `source@+0x08` VMValue2 -> TString
+(data `=CorePackages...`), `lineinfo@+0x10` VMValue1 (line-delta
+bytes), `debugninsn@+0x30` VMValue4 (null = -addr), `debugname@+0x48`
+VMValue4 -> TString, `k@+0x60` plain TValue array (verified double
+1000.0 + tt=3 slot), `code@+0x68` plain (permuted bytecode),
+`abslineinfo@+0x70` VMValue1 (increasing line ints), `codeentry@+0x80`
+== code, `optimized@+0x88` plain Proto*. TString layout itself is
+vendored-identical (next@+0x08, hash@+0x10, len@+0x14 verified
+83/84/82, data@+0x18 inline). `lobject.h` Proto reordered accordingly
+(int block: sizelineinfo@+0x98 ... linedefined@+0xB0, sizelocvars
+@+0xB4, sizeupvalues@+0xB8) and `Encryptions.hpp` macros updated
+(SOURCE->VM2, LINEINFO->VM1, ABSLINEINFO->VM1, LOCVARS->VM2,
+DEBUGNAME->VM4, DEBUGINSN->VM4). Remaining guesses: header byte
+order (+3..+7), `p@+0x38`, `typeinfo@+0x78` VMValue2, `upvalues@+0x58`
+plain, `gclist@+0x50`. Next attach fault (if any) will land in
+`stage=load` again or `stage=runtime` (client execution) — both now
+captured with RIP.
+
 ### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
 
 New-build session in `exeki-payload.log`: SC found at 2s, plain candidate

@@ -335,6 +335,15 @@ struct FeedbackVectorSlot
 // clang-format off
 typedef struct Proto
 {
+    // 0.750 layout (census PID 13548): source@+0x08 VMValue2 -> TString,
+    // lineinfo@+0x10 VMValue1 (line-delta bytes), debuginsn@+0x30
+    // VMValue4 (null = -addr), debugname@+0x48 VMValue4 -> TString,
+    // k@+0x60 plain TValue array (verified double+tt slots), code@+0x68
+    // plain (permuted bytecode), abslineinfo@+0x70 VMValue1 (increasing
+    // line ints), codeentry@+0x80 == code, optimized@+0x88 plain Proto*.
+    // Int block: sizelineinfo@+0x98, bytecodeid@+0x9C, linegaplog2@+0xA0,
+    // sizep@+0xA4, sizek@+0xA8, sizecode@+0xAC, linedefined@+0xB0,
+    // sizelocvars@+0xB4, sizeupvalues@+0xB8, sizetypeinfo@+0xBC.
     CommonHeader;
     uint8_t flags; // 0x03
     uint8_t is_vararg; // 0x04
@@ -342,40 +351,40 @@ typedef struct Proto
     uint8_t nups; // 0x06
     uint8_t maxstacksize; // 0x07
     PROTO_SOURCE_ENC<TString*> source; // 0x08
-    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x10
+    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x10
     PROTO_USERDATA_ENC<void*> userdata; // 0x18
     void* execdata; // 0x20
-    uintptr_t exectarget; // 0x28
-    uint8_t execflags; // 0x30
-    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x38
-    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x40
-    struct Proto** p; // 0x48
-    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x50
-    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x58
-    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x60
-    PROTO_UPVALUES_ENC<TString**> upvalues; // 0x68
-    TValue* k; // 0x70
-    Instruction* code; // 0x78
-    int execcount; // 0x80
-    Instruction* codeentry; // 0x88
-    GCObject* gclist; // 0x90
+    VMValue3<uintptr_t> exectarget; // 0x28
+    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x30
+    struct Proto** p; // 0x38
+    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x40
+    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x48
+    GCObject* gclist; // 0x50
+    TString** upvalues; // 0x58
+    TValue* k; // 0x60
+    Instruction* code; // 0x68
+    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x70
+    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x78
+    Instruction* codeentry; // 0x80
+    struct Proto* optimized; // 0x88
+    struct Proto* deoptimized; // 0x90
     int sizelineinfo; // 0x98
     int bytecodeid; // 0x9C
     int linegaplog2; // 0xA0
     int sizep; // 0xA4
     int sizek; // 0xA8
     int sizecode; // 0xAC
-    int sizeupvalues; // 0xB0
-    int linedefined; // 0xB4
-    int sizelocvars; // 0xB8
+    int linedefined; // 0xB0
+    int sizelocvars; // 0xB4
+    int sizeupvalues; // 0xB8
     int sizetypeinfo; // 0xBC
     FeedbackVectorSlot* feedbackvec; // 0xC0
+    int execcount; // 0xC4
     uint32_t feedbackvecsize; // 0xC8
     uint32_t funid; // 0xCC
-    struct Proto* optimized; // 0xD0
-    struct Proto* deoptimized; // 0xD8
-    uint64_t cost; // 0xE0
-    void* lazychunk; // 0xE8 opaque LuauLazyChunk*
+    uint64_t cost; // 0xD0
+    void* lazychunk; // 0xD8 opaque LuauLazyChunk*
+    uint64_t _pad_proto[2]; // 0xE0..0xEF
 } Proto;
 // clang-format on
 
@@ -515,8 +524,11 @@ typedef struct LuaTable
     struct LuaTable* metatable; // 0x20
     GCObject* gclist; // 0x28
 } LuaTable;
-static_assert(offsetof(Proto, userdata) == 0x18, "Proto::userdata offset (0.749)");
-static_assert(offsetof(Proto, p) == 0x48, "Proto::p offset (0.749)");
+static_assert(offsetof(Proto, userdata) == 0x18, "Proto::userdata offset (0.750)");
+static_assert(offsetof(Proto, p) == 0x38, "Proto::p offset (0.750)");
+static_assert(offsetof(Proto, code) == 0x68, "Proto::code offset (0.750)");
+static_assert(offsetof(Proto, k) == 0x60, "Proto::k offset (0.750)");
+static_assert(sizeof(Proto) == 0xF0, "Proto size (0.750)");
 static_assert(offsetof(Closure, env) == 0x10, "Closure::env offset (0.749)");
 static_assert(offsetof(LuaTable, lsizenode) == 0x04, "LuaTable::lsizenode offset (0.750)");
 static_assert(offsetof(LuaTable, node) == 0x10, "LuaTable::node offset (0.750)");
