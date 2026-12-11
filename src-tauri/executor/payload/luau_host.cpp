@@ -1718,11 +1718,10 @@ void warmup_loop() {
                 std::string error;
                 g_pump_stage = "newthread";
                 g_pump_fault_active = true;
-                PVOID pump_guard = AddVectoredExceptionHandler(1, pump_fault_handler);
+                AddVectoredExceptionHandler(1, pump_fault_handler);  // permanent: also captures later client-thread faults from our pump
                 const bool pumped = schedule_pump(state, error);
-                if (pump_guard) RemoveVectoredExceptionHandler(pump_guard);
-                g_pump_fault_active = false;
                 if (pumped) {
+                    g_pump_stage = "runtime";
                     g_ready.store(true);
                     emit("status", "", "ready");
                     return;

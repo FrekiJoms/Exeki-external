@@ -492,29 +492,36 @@ typedef struct LuaNode
 // clang-format off
 typedef struct LuaTable
 {
+    // 0.750 layout (census PID 11744/23260): nodemask8@+0x03 (63/127/7
+    // = capacity-1), lsizenode@+0x04 (6 -> 64 registry nodes), safeenv
+    // @+0x05, readonly@+0x06 (metatables nonzero, registry zero),
+    // tmcache@+0x07 (metatables nonzero, registry zero). Array@+0x18
+    // (registry: 16/16 sane TValue slots + thread ref at slot 5),
+    // node@+0x10, metatable@+0x20, gclist@+0x28. Size 0x30.
     CommonHeader;
-    uint8_t safeenv; // 0x03
-    uint8_t readonly; // 0x04
-    uint8_t nodemask8; // 0x05
-    uint8_t tmcache; // 0x06
-    uint8_t lsizenode; // 0x07
+    uint8_t nodemask8; // 0x03
+    uint8_t lsizenode; // 0x04
+    uint8_t safeenv; // 0x05
+    uint8_t readonly; // 0x06
+    uint8_t tmcache; // 0x07
     int sizearray; // 0x08
     union
     {
         int lastfree; // 0x0C
         int aboundary; // 0x0C
     };
-    struct LuaTable* metatable; // 0x10
-    LuaNode* node; // 0x18
-    TValue* array; // 0x20
+    LuaNode* node; // 0x10
+    TValue* array; // 0x18
+    struct LuaTable* metatable; // 0x20
     GCObject* gclist; // 0x28
 } LuaTable;
 static_assert(offsetof(Proto, userdata) == 0x18, "Proto::userdata offset (0.749)");
 static_assert(offsetof(Proto, p) == 0x48, "Proto::p offset (0.749)");
 static_assert(offsetof(Closure, env) == 0x10, "Closure::env offset (0.749)");
-static_assert(offsetof(LuaTable, lsizenode) == 0x07, "LuaTable::lsizenode offset (0.749)");
-static_assert(offsetof(LuaTable, node) == 0x18, "LuaTable::node offset (0.749)");
-static_assert(offsetof(LuaTable, array) == 0x20, "LuaTable::array offset (0.749)");
+static_assert(offsetof(LuaTable, lsizenode) == 0x04, "LuaTable::lsizenode offset (0.750)");
+static_assert(offsetof(LuaTable, node) == 0x10, "LuaTable::node offset (0.750)");
+static_assert(offsetof(LuaTable, array) == 0x18, "LuaTable::array offset (0.750)");
+static_assert(sizeof(LuaTable) == 0x30, "LuaTable size (0.750)");
 // clang-format on
 
 typedef struct LuauClass

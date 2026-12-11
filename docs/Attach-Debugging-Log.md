@@ -414,6 +414,24 @@ the payload log, plus a VEH around `schedule_pump` appending
 Next attach attempt pinpoints the crashing sub-step and fault RIP;
 fix that field/offset and iterate.
 
+### 8.10 Pump fault at anchor -> LuaTable port
+
+Instrumented attach (two sessions): `newthread ok`, then AV at
+`stage=anchor`, RIP RVA `0x1CCC4` both times — `lua_ref` into the
+registry. Registry offset itself was right (`global+0x620` table holds
+a thread TValue in its array); the fault was the **LuaTable
+permutation**: vendored `array@+0x20/node@+0x18` vs 0.750
+`node@+0x10/array@+0x18`, and header bytes
+`nodemask8@+3 (63/127/7 = capacity-1), lsizenode@+4 (6 -> 64 registry
+nodes, first empty slot 52), safeenv@+5, readonly@+6 (metatables
+nonzero, registry zero), tmcache@+7 (metatables nonzero, registry
+zero)`. LuaNode layout unchanged (val@0/key@16, stride 0x20, registry
+C-function lightuserdata keys confirm). `lobject.h` LuaTable ported
+(size 0x30, asserts updated). Pump VEH is now permanent
+(`stage=runtime` after ready) so client-thread execution faults from
+our chunk (e.g. a permuted Proto) are also captured to
+`exeki-fault.log`.
+
 ### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
 
 New-build session in `exeki-payload.log`: SC found at 2s, plain candidate
