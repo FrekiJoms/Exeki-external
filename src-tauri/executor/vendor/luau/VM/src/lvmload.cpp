@@ -273,6 +273,8 @@ static void remapUserdataTypes(char* data, size_t size, uint8_t* userdataRemappi
     LUAU_ASSERT(offset == size);
 }
 
+extern "C" void exeki_pump_stage(const char* stage);
+
 static int loadsafe(
     lua_State* L,
     TempBuffer<TString*>& strings,
@@ -325,8 +327,10 @@ static int loadsafe(
     // env is 0 for current environment and a stack index otherwise
     LuaTable* envt = (env == 0) ? L->gt : hvalue(luaA_toobject(L, env));
 
+    exeki_pump_stage("load-source");
     TString* source = luaS_new(L, chunkname);
 
+    exeki_pump_stage("load-strings");
     // string table
     unsigned int stringCount = readVarInt(data, size, offset);
     strings.allocate(L, stringCount);
@@ -339,6 +343,7 @@ static int loadsafe(
         offset += length;
     }
 
+    exeki_pump_stage("load-remap");
     // userdata type remapping table
     // for unknown userdata types, the entry will remap to common 'userdata' type
     const uint32_t userdataTypeLimit = LBC_TYPE_TAGGED_USERDATA_END - LBC_TYPE_TAGGED_USERDATA_BASE;
@@ -364,6 +369,7 @@ static int loadsafe(
         }
     }
 
+    exeki_pump_stage("load-protos");
     // proto table
     unsigned int protoCount = readVarInt(data, size, offset);
     protos.allocate(L, protoCount);
@@ -371,6 +377,7 @@ static int loadsafe(
     for (unsigned int i = 0; i < protoCount; ++i)
     {
         Proto* p = luaF_newproto(L);
+        exeki_pump_stage("load-proto-header");
         p->source = source;
         p->bytecodeid = int(i);
         p->funid = L->global->lastprotoid == 0 ? 0 : L->global->lastprotoid++;
@@ -442,6 +449,7 @@ static int loadsafe(
             }
         }
 
+        exeki_pump_stage("load-code");
         const int sizecode = readVarInt(data, size, offset);
         p->code = luaM_newarray(L, sizecode, Instruction, p->memcat);
         p->sizecode = sizecode;
@@ -451,6 +459,7 @@ static int loadsafe(
 
         p->codeentry = p->code;
 
+        exeki_pump_stage("load-constants");
         const int sizek = readVarInt(data, size, offset);
         p->k = luaM_newarray(L, sizek, TValue, p->memcat);
         p->sizek = sizek;
@@ -618,6 +627,7 @@ static int loadsafe(
             }
         }
 
+        exeki_pump_stage("load-udata");
         if (FFlag::LuauUdataDirectAccess5)
         {
             for (Instruction* instruction = p->code; instruction < p->code + p->sizecode;)
@@ -660,6 +670,7 @@ static int loadsafe(
             }
         }
 
+        exeki_pump_stage("load-parray");
         const int sizep = readVarInt(data, size, offset);
         p->p = luaM_newarray(L, sizep, Proto*, p->memcat);
         p->sizep = sizep;
@@ -673,6 +684,7 @@ static int loadsafe(
         p->linedefined = readVarInt(data, size, offset);
         p->debugname = readString(strings, data, size, offset);
 
+        exeki_pump_stage("load-lineinfo");
         uint8_t lineinfo = read<uint8_t>(data, size, offset);
 
         if (lineinfo)
@@ -703,6 +715,7 @@ static int loadsafe(
             }
         }
 
+        exeki_pump_stage("load-debuginfo");
         uint8_t debuginfo = read<uint8_t>(data, size, offset);
 
         if (debuginfo)
@@ -755,6 +768,7 @@ static int loadsafe(
         protos[i] = p;
     }
 
+    exeki_pump_stage("load-mainclosure");
     // "main" proto is pushed to Lua stack
     uint32_t mainid = readVarInt(data, size, offset);
     Proto* main = protos[mainid];

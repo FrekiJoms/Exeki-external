@@ -1870,3 +1870,11 @@ void HostCancel(const std::string& run_id) {
 }
 
 }  // namespace exeki
+
+// Called from the vendored loader (lvmload.cpp) at section boundaries so
+// a fault inside luau_load names the exact section in exeki-fault.log
+// and the payload log shows the last section entered.
+extern "C" void exeki_pump_stage(const char* stage) {
+    exeki::g_pump_stage = stage;
+    exeki::emit("status", "", std::string("initializing: pump step ") + (stage ? stage : "?"));
+}

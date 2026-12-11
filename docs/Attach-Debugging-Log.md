@@ -455,6 +455,17 @@ plain, `gclist@+0x50`. Next attach fault (if any) will land in
 `stage=load` again or `stage=runtime` (client execution) — both now
 captured with RIP.
 
+### 8.12 Load-stage fault persists (RVA 0x28B39) -> in-loader hooks
+
+After the Proto port, attach still crashed at `stage=load` (new RIP
+`0x1E0028B39`; setglobals+compile passed). Artifact download is
+auth-gated (401), so RIP->function via the binary isn't available;
+instead `lvmload.cpp` now calls `exeki_pump_stage()` (implemented in
+`luau_host.cpp`) at every `loadsafe` section boundary
+(source/strings/remap/protos/proto-header/code/constants/udata/
+parray/lineinfo/debuginfo/mainclosure). The next crash names the
+exact loader section in both logs.
+
 ### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
 
 New-build session in `exeki-payload.log`: SC found at 2s, plain candidate
