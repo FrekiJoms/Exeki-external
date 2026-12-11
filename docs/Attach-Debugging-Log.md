@@ -432,6 +432,26 @@ C-function lightuserdata keys confirm). `lobject.h` LuaTable ported
 our chunk (e.g. a permuted Proto) are also captured to
 `exeki-fault.log`.
 
+### 8.15 Task lookup failure -> tmname/gclist-metatable offsets (PID 24096)
+
+Attach with main-thread root reached `pump step load ok` then clean
+error `task library is not available` (no crash; game survived).
+Main gt verified by probe: `task` at node 14 = `hash & 127` with
+lsizenode=7 (lookup math correct), TString hash encoding VMValue3
+correct (decodes match `luaS_hash` exactly for `task`/`game`).
+Root causes found by census: (1) `tmname` actually at `global+0x338`
+(`__index` TString field; `__namecall` at +0x350) and `ttname` at
+`global+0x3E0` (`number`/`string`/`table`/`function` at +0x3F8/+0x408/
++0x410/+0x418) — the port had `mt[]` there, so `luaT_gettm` read a
+garbage `__index` key and the sandbox proxy chain missed. (2) LuaTable
+`gclist@+0x20 / metatable@+0x28` (gt's +0x20 holds the mainthread GC
+link, not a table) — vendored metatable reads hit the gclist slot.
+Both fixed (tmname/ttname relocated, mt[] placed after ttname as an
+unverified placeholder; LuaTable gclist/metatable swapped). Also
+recorded: re-injection into an already-injected process AVs during
+bootstrap (stage=Pending) — injector now pre-flights the
+`exeki-<pid>` pipe and fails cleanly (see `main.cpp`).
+
 ### 8.11 Load-stage fault -> Proto port (PID 13548 census)
 
 Next fault: `stage=load`, RIP RVA `0x1E737` (anchor/configure/sandbox

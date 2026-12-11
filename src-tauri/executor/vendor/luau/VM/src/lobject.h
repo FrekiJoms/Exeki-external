@@ -521,8 +521,8 @@ typedef struct LuaTable
     };
     LuaNode* node; // 0x10
     TValue* array; // 0x18
-    struct LuaTable* metatable; // 0x20
-    GCObject* gclist; // 0x28
+    GCObject* gclist; // 0x20 (gt's gclist == mainthread object; census PID 24096)
+    struct LuaTable* metatable; // 0x28
 } LuaTable;
 static_assert(offsetof(Proto, userdata) == 0x18, "Proto::userdata offset (0.750)");
 static_assert(offsetof(Proto, p) == 0x38, "Proto::p offset (0.750)");

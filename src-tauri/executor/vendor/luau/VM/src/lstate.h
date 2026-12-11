@@ -223,9 +223,9 @@ typedef struct global_State
     UpVal uvhead; // 0x1C8
     struct lua_Page* freegcopages[LUA_SIZECLASSES]; // 0x1F0
     struct lua_Page* allgcopages; // 0x330
-    struct LuaTable* mt[LUA_T_COUNT]; // 0x338
-    TString* tmname[TM_N]; // 0x3A0
-    TString* ttname[LUA_T_COUNT]; // 0x448
+    TString* tmname[TM_N]; // 0x338
+    TString* ttname[LUA_T_COUNT]; // 0x3E0
+    struct LuaTable* mt[LUA_T_COUNT]; // 0x448 (placement unverified; see log §8.15)
     uint64_t cagealloc; // 0x4B0 opaque
     struct lua_Page* allgcopages_cage; // 0x4B8
     struct lua_Page* sweepgcopage_cage; // 0x4C0
@@ -320,6 +320,8 @@ static_assert(offsetof(global_State, mainthread) == 0x78, "global_State::mainthr
 static_assert(offsetof(global_State, cb) == 0x660, "global_State::cb offset (0.750)");
 static_assert(offsetof(global_State, frealloc) == 0x40, "global_State::frealloc offset (0.750)");
 static_assert(offsetof(global_State, registry) == 0x620, "global_State::registry offset (0.750)");
+static_assert(offsetof(global_State, tmname) == 0x338, "global_State::tmname offset (0.750)");
+static_assert(offsetof(global_State, ttname) == 0x3E0, "global_State::ttname offset (0.750)");
 // clang-format on
 
 /*
