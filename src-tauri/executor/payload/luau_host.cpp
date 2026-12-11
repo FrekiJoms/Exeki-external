@@ -879,6 +879,14 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
             }
         }
     }
+    // NOTE: plain/decrypt/xor-low slot scans are intentionally skipped
+    // (dead code below): they never validated a thread on any 0.750
+    // census (decrypt matrix = 0 hits, known-plaintext slot solve = 0),
+    // and their busy loops get the warmup thread externally terminated
+    // within seconds (PID 12304: tid vanished before the first
+    // heartbeat while the service thread stayed alive). Discovery is
+    // holder-walk-only; failed attempts sleep in the warmup loop.
+    return nullptr;
     // Plaintext pointers stored directly in ScriptContext.
     for (uint32_t off = 0; off + sizeof(uint64_t) <= kScanSpan; off += 8) {
         if (scan_aborted()) return nullptr;
