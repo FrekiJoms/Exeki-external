@@ -865,11 +865,33 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
                         if (!plausible_state_ptr(cand)) continue;
                         if (!read_state_snapshot(cand, buf, sizeof(buf))) continue;
                         if (!header_ok_snapshot(buf, sizeof(buf))) continue;
-                        if (lua_State* found = accept_candidate_snapshot(cand, buf, sizeof(buf), script_context)) return found;
                         if (holder_thread_ok(buf, sizeof(buf), script_context)) {
+                            // Holder threads may be coroutines whose gt lacks
+                            // the task library; resolve the main thread via
+                            // registry array slot 0 (LUA_RIDX_MAINTHREAD)
+                            // and root the pump there (census PID 20868:
+                            // main gt holds task@node14 = hash&127 ✓).
+                            uint64_t global = 0;
+                            snapshot_qword(buf, sizeof(buf), 0x18, global);
+                            uint64_t regtab = 0, regarr = 0, maincand = 0;
+                            if (plausible_state_ptr(global) && read_value(global + 0x620, regtab) &&
+                                plausible_state_ptr(regtab) && read_value(regtab + 0x18, regarr) &&
+                                plausible_state_ptr(regarr) && read_value(regarr, maincand) &&
+                                plausible_state_ptr(maincand) && maincand != cand &&
+                                read_state_snapshot(maincand, buf, sizeof(buf)) &&
+                                header_ok_snapshot(buf, sizeof(buf)) &&
+                                holder_thread_ok(buf, sizeof(buf), script_context)) {
+                                if (lua_State* mainstate = accept_candidate_snapshot(maincand, buf, sizeof(buf), script_context)) return mainstate;
+                                g_found_pump_compatible = false;
+                                return reinterpret_cast<lua_State*>(maincand);
+                            }
+                            if (!read_state_snapshot(cand, buf, sizeof(buf))) continue;
+                            if (lua_State* found = accept_candidate_snapshot(cand, buf, sizeof(buf), script_context)) return found;
+                            holder_thread_ok(buf, sizeof(buf), script_context);
                             g_found_pump_compatible = false;
                             return reinterpret_cast<lua_State*>(cand);
                         }
+                        if (lua_State* found = accept_candidate_snapshot(cand, buf, sizeof(buf), script_context)) return found;
                         if (!reported_rejection) {
                             reported_rejection = true;
                             emit("status", "", std::string("initializing: candidate rejected (holder slot +") + std::to_string(eoff + foff) + ")");

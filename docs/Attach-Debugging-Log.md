@@ -467,6 +467,25 @@ the ignored lists within our own allocations. Pages leak for the
 session (acceptable for attach/testing; refine once the true
 freepages/freegcopages offsets are pinned from a global dump).
 
+### 8.14 Load succeeds; task lookup needs the main thread (PID 28276/20868)
+
+Attach on the fresh-page allocator build: all pump steps through
+`load-mainclosure` and `pump step load ok` passed, then clean error
+`Roblox's task library is not available on this thread` from
+`schedule_closure` — no crash. Holder threads are coroutines whose gt
+is a tiny env table (lsizenode=2, no `task` key in a 32768-node scan).
+Main thread identified via registry array slot 0 (tt=9, ExtraSpace
+chain to SC, stack/base/top/last ordering confirms the ported
+`lua_State` offsets). Main gt (`lsizenode=7, nodemask=127`) holds
+`task` at node 14 = `luaS_hash("task") & 127` exactly, and `game` at
+node 93 = `hash & 127` — lookup semantics with ported
+`nodemask8@+3/lsizenode@+4` are correct. Payload holder walk now
+resolves registry[mainthread] from any holder thread and roots the
+pump there. Also: injector re-injection guard (pipe-exists pre-flight
+in `main.cpp`) — a third attach into an already-injected process
+(PID 28276) AV'd during bootstrap at stage=Pending; the injector now
+fails cleanly instead of mapping a second payload copy.
+
 ### 8.12 Load-stage fault persists (RVA 0x28B39) -> in-loader hooks
 
 After the Proto port, attach still crashed at `stage=load` (new RIP

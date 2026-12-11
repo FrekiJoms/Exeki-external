@@ -231,6 +231,26 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring full_pipe = pipe_name;
     if (full_pipe.rfind(L"\\\\.\\pipe\\", 0) != 0) full_pipe = L"\\\\.\\pipe\\" + full_pipe;
 
+    {
+        // Re-injection guard: a payload from an earlier attach in this
+        // process still owns the pipe; mapping a second copy crashes the
+        // target inside bootstrap (observed PID 28276 third try,
+        // stage=Pending AV). Fail cleanly instead.
+        HANDLE existing = CreateFileW(full_pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (existing != INVALID_HANDLE_VALUE) {
+            CloseHandle(existing);
+            std::fprintf(stderr, "Exeki is already injected into PID %lu; detach first or restart Roblox.\n",
+                         static_cast<unsigned long>(pid));
+            return 4;
+        }
+        const DWORD pipe_error = GetLastError();
+        if (pipe_error != ERROR_FILE_NOT_FOUND && pipe_error != ERROR_PATH_NOT_FOUND) {
+            std::fprintf(stderr, "Exeki pipe already exists for PID %lu (error %lu); detach first or restart Roblox.\n",
+                         static_cast<unsigned long>(pid), static_cast<unsigned long>(pipe_error));
+            return 4;
+        }
+    }
+
     if (!exeki::enable_debug_privilege(error)) {
         std::fprintf(stderr, "Privilege note: %s\n", error.c_str());
     }
