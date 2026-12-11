@@ -379,12 +379,12 @@ typedef struct Proto
     int sizeupvalues; // 0xB8
     int sizetypeinfo; // 0xBC
     FeedbackVectorSlot* feedbackvec; // 0xC0
-    int execcount; // 0xC4
     uint32_t feedbackvecsize; // 0xC8
     uint32_t funid; // 0xCC
-    uint64_t cost; // 0xD0
-    void* lazychunk; // 0xD8 opaque LuauLazyChunk*
-    uint64_t _pad_proto[2]; // 0xE0..0xEF
+    int execcount; // 0xD0 (pad to 0xD8 for cost alignment)
+    uint64_t cost; // 0xD8
+    void* lazychunk; // 0xE0 opaque LuauLazyChunk*
+    uint64_t _pad_proto; // 0xE8
 } Proto;
 // clang-format on
 
