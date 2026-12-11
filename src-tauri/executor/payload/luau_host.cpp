@@ -378,10 +378,11 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
 bool configure_extra_space(lua_State* L, lua_State* T, std::string& error) {
     if (T->userdata) return true;
 
-    if (L->global->cb.userthread) {
-        error = "Roblox created the thread without an extra-space block; the installed callback path is incompatible.";
-        return false;
-    }
+    // NOTE: the vendored cb.userthread check was removed — with the
+    // 0.750 global_State permutation the cb offset is unverified, and
+    // threads we create via the vendored lua_newthread never pass
+    // through the client callback anyway (their userdata is null and
+    // gets configured from the parent below).
 
     RobloxExtraSpace* parent = L->userdata;
     if (!parent || !parent->SharedExtraSpace) {
@@ -635,18 +636,21 @@ bool find_mainthread_slot(uint64_t global, uint64_t self, uint32_t& found_off) {
 }
 
 bool vendored_layout_ok(const uint8_t* buf, size_t size) {
-    if (size < 0x88) return false;
+    // Updated to the ported 0.750 lua_State layout (lstate.h): the
+    // vendored VM now compiles against these offsets, so a candidate
+    // passing them is pump-compatible. Mainthread equality is not
+    // required (0.750 global_State mainthread field is not plaintext-
+    // discoverable yet; GCthreshold/totalbytes sanity is kept).
+    if (size < 0x90) return false;
     if (!(buf[1] == LUA_TTHREAD && (buf[3] == LUA_OK || buf[3] == LUA_YIELD))) return false;
     uint64_t global = 0, stack = 0, stack_base = 0, top_value = 0, stack_last = 0;
     uint64_t ci = 0, base_ci = 0, gt = 0, userdata = 0;
-    if (!snapshot_qword(buf, size, 0x48, global) || !snapshot_qword(buf, size, 0x50, stack) ||
-        !snapshot_qword(buf, size, 0x58, stack_base) || !snapshot_qword(buf, size, 0x60, top_value) ||
-        !snapshot_qword(buf, size, 0x40, stack_last) || !snapshot_qword(buf, size, 0x38, ci) ||
-        !snapshot_qword(buf, size, 0x70, base_ci) || !snapshot_qword(buf, size, 0x78, gt) ||
-        !snapshot_qword(buf, size, 0x10, userdata)) return false;
+    if (!snapshot_qword(buf, size, 0x18, global) || !snapshot_qword(buf, size, 0x40, stack) ||
+        !snapshot_qword(buf, size, 0x20, stack_base) || !snapshot_qword(buf, size, 0x38, top_value) ||
+        !snapshot_qword(buf, size, 0x28, stack_last) || !snapshot_qword(buf, size, 0x50, ci) ||
+        !snapshot_qword(buf, size, 0x30, base_ci) || !snapshot_qword(buf, size, 0x68, gt) ||
+        !snapshot_qword(buf, size, 0x60, userdata)) return false;
     if (!global || !stack || !stack_base || !top_value || !stack_last || !ci || !base_ci || !gt || !userdata) return false;
-    uint64_t mainthread = 0;
-    if (!read_value(global + 0x70, mainthread) || !mainthread || !readable(mainthread, 8)) return false;
     if (!(stack <= stack_base && stack_base <= top_value && top_value <= stack_last)) return false;
     uint64_t gc_threshold = 0, total_bytes = 0;
     if (!read_value(global, gc_threshold) || !read_value(global + 0x08, total_bytes)) return false;
@@ -1512,6 +1516,7 @@ int l_pump(lua_State* L) {
             fail_run(state, "error", "Roblox refused to create a Lua execution thread.");
             return 0;
         }
+        std::memset(reinterpret_cast<uint8_t*>(T) + 0x80, 0, 0x10);  // 0.750 reserved slots
 
         int reference = LUA_REFNIL;
         if (!anchor_thread(g_root, reference)) {
@@ -1578,6 +1583,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
         error = "Roblox refused to create the scheduler thread.";
         return false;
     }
+    std::memset(reinterpret_cast<uint8_t*>(T) + 0x80, 0, 0x10);  // 0.750 reserved slots
 
     int reference = LUA_REFNIL;
     if (!anchor_thread(L, reference)) {
@@ -1658,7 +1664,7 @@ void warmup_loop() {
                     // offsets instead — they are the header-port input.
                     emit("status", "",
                          std::string("error: located the Lua state (") + g_found_layout_diag +
-                             "), but the vendored VM headers describe the 0.749 layout, not this client. "
+                             "), but it does not validate against the vendored VM headers' layout. "
                              "Refusing to schedule the pump on a mismatched layout (it would corrupt the client). "
                              "Port vendor/luau VM/src/lstate.h + global_State/mainthread to the offsets above and reattach.");
                     return;

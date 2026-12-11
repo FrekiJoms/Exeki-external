@@ -19,13 +19,17 @@
 // clang-format off
 typedef struct stringtable
 {
-    int size; // 0x00
-    uint32_t nuse; // 0x04
-    uint32_t saltadd; // 0x08
-    uint8_t hashshift; // 0x0C
-    TString** hash; // 0x10
-    uint32_t saltmult; // 0x18
-} stringtable;
+    // 0.750 layout (census PID 23260): hash array first, size at +0x08
+    // (262144 at global+0x58), nuse at +0x18 (125264 at global+0x68).
+    TString** hash; // 0x00
+    int size; // 0x08
+    uint32_t saltadd; // 0x0C
+    uint32_t saltmult; // 0x10
+    uint32_t _pad_strt; // 0x14
+    uint32_t nuse; // 0x18
+    uint8_t hashshift; // 0x1C
+    uint8_t _pad_strt2[3];
+} stringtable; // 0x20
 // clang-format on
 
 /*
@@ -191,67 +195,73 @@ struct lua_UdataDirectAccessData
 // clang-format off
 typedef struct global_State
 {
+    // 0.750 layout (census PID 23260/9656): frealloc@+0x40 (sole early
+    // IMAGE pointer), strt@+0x50 (hash array at +0x50, size 262144 at
+    // +0x58, nuse 125264 at +0x68), registry@+0x620, cb@+0x660 (IMAGE
+    // cluster 0x660/0x668/0x680). GC fields are kept at the head; the
+    // huge GCthreshold at +0x00 keeps GC steps (which would walk the
+    // permuted page lists) from running during our short pump window.
     size_t GCthreshold; // 0x000
     size_t totalbytes; // 0x008
-    lua_Alloc frealloc; // 0x010
-    void* ud; // 0x018
-    GCObject* gray; // 0x020
-    GCObject* weak; // 0x028
-    GCObject* grayagain; // 0x030
-    int gcgoal; // 0x038
-    int gcstepmul; // 0x03C
-    int gcstepsize; // 0x040
-    uint8_t currentwhite; // 0x044
-    uint8_t gcdisabled; // 0x045
-    uint8_t gcstate; // 0x046
-    uint8_t _pad_gc[1];
-    stringtable strt; // 0x048
-    struct lua_Page* sweepgcopage; // 0x068
-    struct lua_State* mainthread; // 0x070
-    struct lua_Page* allpages; // 0x078
-    struct lua_Page* freepages[LUA_SIZECLASSES]; // 0x080
-    UpVal uvhead; // 0x1C0
-    struct lua_Page* freegcopages[LUA_SIZECLASSES]; // 0x1E8
-    struct lua_Page* allgcopages; // 0x328
-    struct LuaTable* mt[LUA_T_COUNT]; // 0x330
-    TString* tmname[TM_N]; // 0x398
-    TString* ttname[LUA_T_COUNT]; // 0x440
-    uint64_t cagealloc; // 0x4A8 opaque
-    struct lua_Page* allgcopages_cage; // 0x4B0
-    struct lua_Page* sweepgcopage_cage; // 0x4B8
-    struct lua_Page* freegcopages_cage[LUA_SIZECLASSES]; // 0x4C0
-    void* cageud; // 0x600
-    TValue pseudotemp; // 0x608
-    TValue registry; // 0x618
-    int registryfree : 28; // 0x628
-    uint8_t _pad_cb[4];
-    lua_Callbacks cb; // 0x630
-    uint64_t rngstate; // 0x6A0
-    struct lua_jmpbuf* errorjmp; // 0x6A8
-    uint64_t ptrenckey[4]; // 0x6B0
-    lua_ExecutionCallbacks ecb; // 0x6D0
-    alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE]; // 0x730
-    lua_UdataDirectAccessData udatadirect[UTAG_INTERNAL_LIMIT]; // 0x930
-    uint8_t taggedpageset[2688]; // 0x2DC0 opaque
-    int sweeppageset; // 0x3840
+    GCObject* gray; // 0x010
+    GCObject* weak; // 0x018
+    GCObject* grayagain; // 0x020
+    int gcgoal; // 0x028
+    int gcstepmul; // 0x02C
+    int gcstepsize; // 0x030
+    uint8_t currentwhite; // 0x034
+    uint8_t gcdisabled; // 0x035
+    uint8_t gcstate; // 0x036
+    uint8_t _pad_gc[9]; // 0x037..0x03F
+    lua_Alloc frealloc; // 0x040
+    void* ud; // 0x048
+    stringtable strt; // 0x050
+    struct lua_Page* sweepgcopage; // 0x070
+    struct lua_State* mainthread; // 0x078
+    struct lua_Page* allpages; // 0x080
+    struct lua_Page* freepages[LUA_SIZECLASSES]; // 0x088
+    UpVal uvhead; // 0x1C8
+    struct lua_Page* freegcopages[LUA_SIZECLASSES]; // 0x1F0
+    struct lua_Page* allgcopages; // 0x330
+    struct LuaTable* mt[LUA_T_COUNT]; // 0x338
+    TString* tmname[TM_N]; // 0x3A0
+    TString* ttname[LUA_T_COUNT]; // 0x448
+    uint64_t cagealloc; // 0x4B0 opaque
+    struct lua_Page* allgcopages_cage; // 0x4B8
+    struct lua_Page* sweepgcopage_cage; // 0x4C0
+    struct lua_Page* freegcopages_cage[LUA_SIZECLASSES]; // 0x4C8
+    void* cageud; // 0x608
+    TValue pseudotemp; // 0x610
+    TValue registry; // 0x620
+    int registryfree : 28; // 0x630
+    uint8_t _pad_cb[44];
+    lua_Callbacks cb; // 0x660
+    uint64_t rngstate; // 0x6D0
+    struct lua_jmpbuf* errorjmp; // 0x6D8
+    uint64_t ptrenckey[4]; // 0x6E0
+    lua_ExecutionCallbacks ecb; // 0x700
+    alignas(16) uint8_t ecbdata[LUA_EXECUTION_CALLBACK_STORAGE]; // 0x760
+    lua_UdataDirectAccessData udatadirect[UTAG_INTERNAL_LIMIT]; // 0x960
+    uint8_t taggedpageset[2688]; // 0x2DF0 opaque
+    int sweeppageset; // 0x3870
     uint8_t _pad_memcat[4];
-    size_t memcatbytes[LUA_MEMORY_CATEGORIES]; // 0x3848
-    void (*udatagc[LUA_UTAG_LIMIT])(lua_State*, void*); // 0x4048
-    uint64_t udatamark[LUA_UTAG_LIMIT]; // 0x4448 opaque
-    LuaTable* udatamt[LUA_UTAG_LIMIT]; // 0x4848
-    TValue weakregistry; // 0x4C48
-    int weakregistryfree; // 0x4C58
-    int weakregistrytop; // 0x4C5C
-    uint64_t embeddergc; // 0x4C60 opaque
-    TString* lightuserdataname[LUA_LUTAG_LIMIT]; // 0x4C68
-    struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT]; // 0x5068
-    struct Closure* builtinPcall; // 0x54A8
-    struct Closure* builtinXpcall; // 0x54B0
-    uint64_t ptrenckeynew[8]; // 0x54B8
-    bool ptrencactive; // 0x54F8
-    GCStats gcstats; // 0x5500
-    uint32_t lastprotoid; // 0x5598
-    uint32_t lastclassid; // 0x559C
+    size_t memcatbytes[LUA_MEMORY_CATEGORIES]; // 0x3878
+    void (*udatagc[LUA_UTAG_LIMIT])(lua_State*, void*); // 0x4078
+    uint64_t udatamark[LUA_UTAG_LIMIT]; // 0x4478 opaque
+    LuaTable* udatamt[LUA_UTAG_LIMIT]; // 0x4878
+    TValue weakregistry; // 0x4C78
+    int weakregistryfree; // 0x4C88
+    int weakregistrytop; // 0x4C8C
+    uint64_t embeddergc; // 0x4C90 opaque
+    TString* lightuserdataname[LUA_LUTAG_LIMIT]; // 0x4C98
+    struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT]; // 0x5098
+    struct Closure* builtinPcall; // 0x54D8
+    struct Closure* builtinXpcall; // 0x54E0
+    uint64_t ptrenckeynew[8]; // 0x54E8
+    bool ptrencactive; // 0x5528
+    GCStats gcstats; // 0x5530
+    uint32_t lastprotoid; // 0x55C8
+    uint32_t lastclassid; // 0x55CC
 } global_State;
 // clang-format on
 
@@ -261,40 +271,55 @@ typedef struct global_State
 // clang-format off
 struct lua_State
 {
+    // 0.750 layout (census PID 9656/23260): pool stride 0x90, header
+    // bytes [memcat=9, tt=9, marked, status] at +0x00..+0x03 (vendored
+    // CommonHeader interpretation holds: tt@+1, status@+3), namecall
+    // TString* @+0x08, global @+0x18, userdata (ExtraSpace) @+0x60,
+    // gt @+0x68, packed nCcalls block @+0x78. Stack slots: stack@+0x40,
+    // base@+0x20, top@+0x38, stack_last@+0x28 (span 0x280 = 40 slots).
+    // CI slots: base_ci@+0x30, ci@+0x50, end_ci@+0x48 (idle: ci==base_ci,
+    // end_ci-base_ci = 0x150 = 7 frames). stacksize/size_ci and the
+    // trailing encoded field sit at +0x80/+0x88 (vendored VM accesses
+    // stacksize only through the ENC wrapper; reserved88 is zeroed for
+    // threads we create in luau_host).
     CommonHeader;
     uint8_t status; // 0x03
     uint8_t activememcat; // 0x04
     uint8_t singlestep; // 0x05
     bool isactive; // 0x06
-    GCObject* gclist; // 0x08
-    RobloxExtraSpace* userdata; // 0x10
-    unsigned short nCcalls; // 0x18
-    unsigned short baseCcalls; // 0x1A
-    int cachedslot; // 0x1C
-    LuaTable* finalizers; // 0x20
-    LSTATE_STACKSIZE_ENC<int> stacksize; // 0x28
-    int size_ci; // 0x2C
-    TString* namecall; // 0x30
-    CallInfo* ci; // 0x38
-    StkId stack_last; // 0x40
-    global_State* global; // 0x48
-    StkId stack; // 0x50
-    StkId base; // 0x58
-    StkId top; // 0x60
-    CallInfo* end_ci; // 0x68
-    CallInfo* base_ci; // 0x70
-    LuaTable* gt; // 0x78
-    UpVal* openupval; // 0x80
+    uint8_t _pad_state0; // 0x07
+    TString* namecall; // 0x08
+    GCObject* gclist; // 0x10
+    global_State* global; // 0x18
+    StkId base; // 0x20
+    StkId stack_last; // 0x28
+    CallInfo* base_ci; // 0x30
+    StkId top; // 0x38
+    StkId stack; // 0x40
+    CallInfo* end_ci; // 0x48
+    CallInfo* ci; // 0x50
+    LuaTable* finalizers; // 0x58
+    RobloxExtraSpace* userdata; // 0x60
+    LuaTable* gt; // 0x68
+    UpVal* openupval; // 0x70
+    unsigned short nCcalls; // 0x78
+    unsigned short baseCcalls; // 0x7A
+    int cachedslot; // 0x7C
+    LSTATE_STACKSIZE_ENC<int> stacksize; // 0x80
+    int size_ci; // 0x84
+    uint64_t reserved88; // 0x88 (0.750-only field; zeroed for our threads)
 };
-static_assert(offsetof(lua_State, userdata) == 0x10, "lua_State::userdata offset (0.749)");
-static_assert(offsetof(lua_State, ci) == 0x38, "lua_State::ci offset (0.749)");
-static_assert(offsetof(lua_State, global) == 0x48, "lua_State::global offset (0.749)");
-static_assert(offsetof(lua_State, top) == 0x60, "lua_State::top offset (0.749)");
-static_assert(offsetof(lua_State, gt) == 0x78, "lua_State::gt offset (0.749)");
-static_assert(sizeof(lua_State) == 0x88, "lua_State size (0.749)");
-static_assert(offsetof(global_State, strt) == 0x48, "global_State::strt offset (0.749)");
-static_assert(offsetof(global_State, mainthread) == 0x70, "global_State::mainthread offset (0.749)");
-static_assert(offsetof(global_State, cb) == 0x630, "global_State::cb offset (0.749)");
+static_assert(offsetof(lua_State, userdata) == 0x60, "lua_State::userdata offset (0.750)");
+static_assert(offsetof(lua_State, ci) == 0x50, "lua_State::ci offset (0.750)");
+static_assert(offsetof(lua_State, global) == 0x18, "lua_State::global offset (0.750)");
+static_assert(offsetof(lua_State, top) == 0x38, "lua_State::top offset (0.750)");
+static_assert(offsetof(lua_State, gt) == 0x68, "lua_State::gt offset (0.750)");
+static_assert(sizeof(lua_State) == 0x90, "lua_State size (0.750)");
+static_assert(offsetof(global_State, strt) == 0x50, "global_State::strt offset (0.750)");
+static_assert(offsetof(global_State, mainthread) == 0x78, "global_State::mainthread offset (0.750)");
+static_assert(offsetof(global_State, cb) == 0x660, "global_State::cb offset (0.750)");
+static_assert(offsetof(global_State, frealloc) == 0x40, "global_State::frealloc offset (0.750)");
+static_assert(offsetof(global_State, registry) == 0x620, "global_State::registry offset (0.750)");
 // clang-format on
 
 /*

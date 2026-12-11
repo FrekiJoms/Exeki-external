@@ -370,6 +370,38 @@ construction. Live probes additionally found the ExtraSpace pointer at
   every loop now checks the deadline, and no client getter is called
   before the read-only scan has had its chance.
 
+### 8.8 Header port to the 0.750 E-layout (PID 23260 census)
+
+Census-derived field map (E = lua_State base, pool stride 0x90):
+header bytes `[memcat=9, tt=9, marked, status=0]` (vendored CommonHeader
+interpretation holds), `namecall@+0x08` (TString target verified),
+`gclist@+0x10`, `global@+0x18`, `base@+0x20`, `stack_last@+0x28`,
+`base_ci@+0x30`, `top@+0x38`, `stack@+0x40` (span 0x280 = 40 slots),
+`end_ci@+0x48`, `ci@+0x50`, `finalizers@+0x58`, `userdata@+0x60`,
+`gt@+0x68`, `openupval@+0x70`, packed nCcalls block @+0x78,
+`stacksize/size_ci@+0x80`, reserved @+0x88.
+`vendor/luau/VM/src/lstate.h` ported: lua_State reordered to the above
+(`sizeof` 0x90); global_State permuted with `frealloc@+0x40` (sole
+early IMAGE pointer), `ud@+0x48`, custom `strt@+0x50`
+(`hash@+0, size@+8=262144, nuse@+0x18=125264` — hash-array candidate
+verified TString-shaped), `registry@+0x620`, `cb@+0x660` (IMAGE
+cluster). GC page-list fields keep vendored relative order shifted;
+the huge GCthreshold at +0x00 should keep GC steps out of the pump
+window. `mainthread` offset in global is unverified (no plaintext
+thread pointer found in the first 128 KB; likely encrypted) — placed
+at +0x78 by structure, and `vendored_layout_ok` no longer requires
+mainthread equality.
+Payload: validator updated to E-offsets (holder threads now classify
+pump-compatible), `cb.userthread` gate removed in
+`configure_extra_space` (unverifiable offset; our threads never pass
+through the client callback), reserved slots +0x80..+0x90 zeroed on
+threads we create. **Risk:** global_State fields beyond
+frealloc/strt/registry/cb/mainthread are shifted guesses; a wrong
+one will fault inside the pump — now capturable via
+`%TEMP%\exeki-fault.log` only if it happens during CRT entry, and via
+payload-log silence + process exit otherwise. Iterate from the
+attach test result.
+
 ### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
 
 New-build session in `exeki-payload.log`: SC found at 2s, plain candidate
