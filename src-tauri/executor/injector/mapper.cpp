@@ -571,7 +571,8 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                               " fault_code=0x%llX fault_addr=0x%llX fault_rva=0x%llX",
                               (unsigned long long)fault_code, (unsigned long long)fault_addr, (unsigned long long)fault_rva);
                 if (!fault_code && !fault_rva) {
-                    std::strncat_s(faultbuf, " fault_log=%TEMP%\\exeki-fault.log", _TRUNCATE);
+                    const size_t used = std::strlen(faultbuf);
+                    std::snprintf(faultbuf + used, sizeof(faultbuf) - used, "%s", " fault_log=%TEMP%\\exeki-fault.log");
                 }
                 last_error_text = "Target process exited during bootstrap (stage=" + std::string(stage) + ", status=" + std::to_string(observed) + ", exit_code=" + std::to_string(exit_code) + ")." + faultbuf;
                 error = last_error_text;
