@@ -402,6 +402,18 @@ one will fault inside the pump — now capturable via
 payload-log silence + process exit otherwise. Iterate from the
 attach test result.
 
+### 8.9 First pump attempt on the ported headers crashed at schedule_pump
+
+Install of `84d01bd`: discovery reached `scheduling Lua pump...` in two
+consecutive sessions (PIDs incl. 6032) and the process died inside
+`schedule_pump` both times (no `ready`, no error emit, no fault log —
+the bootstrap VEH only covers CRT entry). Added pump instrumentation:
+step emits (`newthread/anchor/configure/sandbox/load` ok) recorded in
+the payload log, plus a VEH around `schedule_pump` appending
+`pump-fault stage=… code=… rip=… rsp=…` to `%TEMP%\exeki-fault.log`.
+Next attach attempt pinpoints the crashing sub-step and fault RIP;
+fix that field/offset and iterate.
+
 ### 8.5 Live test of 043be04 (PID 8380) — thread terminated at ~13s again
 
 New-build session in `exeki-payload.log`: SC found at 2s, plain candidate

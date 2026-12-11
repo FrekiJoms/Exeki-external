@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -1567,6 +1568,38 @@ int l_pump(lua_State* L) {
     return 0;
 }
 
+// Pump fault recorder: schedule_pump runs vendored VM code against the
+// client global/thread objects; a wrong ported offset faults there and
+// kills the process with no payload-log trace. This VEH (active only
+// around schedule_pump) appends the faulting stage + RIP to
+// %TEMP%\exeki-fault.log before the process dies.
+const char* g_pump_stage = "";
+volatile bool g_pump_fault_active = false;
+
+LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
+    if (!g_pump_fault_active || !info || !info->ExceptionRecord || !info->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    g_pump_fault_active = false;
+    const char* temp = std::getenv("TEMP");
+    char path[280] = {};
+    if (temp && *temp) {
+        std::snprintf(path, sizeof(path), "%s\\exeki-fault.log", temp);
+    } else {
+        std::snprintf(path, sizeof(path), "C:\\Windows\\Temp\\exeki-fault.log");
+    }
+    if (FILE* file = std::fopen(path, "a")) {
+        std::fprintf(file, "pump-fault stage=%s code=0x%08lX rip=0x%llX rsp=0x%llX tid=%lu\n",
+                     g_pump_stage ? g_pump_stage : "?",
+                     static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
+                     static_cast<unsigned long long>(info->ContextRecord->Rip),
+                     static_cast<unsigned long long>(info->ContextRecord->Rsp),
+                     static_cast<unsigned long>(GetCurrentThreadId()));
+        std::fclose(file);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 bool schedule_pump(lua_State* L, std::string& error) {
     static const char* pump_source =
         "task.spawn(function()\n"
@@ -1584,6 +1617,8 @@ bool schedule_pump(lua_State* L, std::string& error) {
         return false;
     }
     std::memset(reinterpret_cast<uint8_t*>(T) + 0x80, 0, 0x10);  // 0.750 reserved slots
+    g_pump_stage = "anchor";
+    emit("status", "", "initializing: pump step newthread ok");
 
     int reference = LUA_REFNIL;
     if (!anchor_thread(L, reference)) {
@@ -1591,13 +1626,19 @@ bool schedule_pump(lua_State* L, std::string& error) {
         error = "Could not anchor the scheduler thread.";
         return false;
     }
+    g_pump_stage = "configure";
+    emit("status", "", "initializing: pump step anchor ok");
 
     if (!configure_extra_space(L, T, error)) {
         lua_settop(L, original_top);
         return false;
     }
+    g_pump_stage = "sandbox";
+    emit("status", "", "initializing: pump step configure ok");
     set_thread_capabilities(T);
     luaL_sandboxthread(T);
+    g_pump_stage = "load";
+    emit("status", "", "initializing: pump step sandbox ok");
 
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
@@ -1611,6 +1652,8 @@ bool schedule_pump(lua_State* L, std::string& error) {
         lua_pop(T, 1);
         return false;
     }
+    g_pump_stage = "spawn";
+    emit("status", "", "initializing: pump step load ok");
 
     Closure* closure = clvalue(T->top - 1);
     if (!closure || !closure->l.p) {
@@ -1673,7 +1716,13 @@ void warmup_loop() {
 
                 g_root = state;
                 std::string error;
-                if (schedule_pump(state, error)) {
+                g_pump_stage = "newthread";
+                g_pump_fault_active = true;
+                PVOID pump_guard = AddVectoredExceptionHandler(1, pump_fault_handler);
+                const bool pumped = schedule_pump(state, error);
+                if (pump_guard) RemoveVectoredExceptionHandler(pump_guard);
+                g_pump_fault_active = false;
+                if (pumped) {
                     g_ready.store(true);
                     emit("status", "", "ready");
                     return;
