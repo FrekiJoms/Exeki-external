@@ -455,6 +455,18 @@ plain, `gclist@+0x50`. Next attach fault (if any) will land in
 `stage=load` again or `stage=runtime` (client execution) — both now
 captured with RIP.
 
+### 8.13 Load fault at debuginfo -> fresh-page allocator bypass
+
+Instrumented attach: `... load-parray ✓ load-lineinfo ✓` then fault
+at `stage=load-debuginfo` (RIP RVA `0x28171`). Locvars/upvalues
+allocations go through `newblock` freepages lists at guessed global
+offsets. Bypass: `newblock`/`newgcoblock` in `lmem.cpp` now ignore
+the client page freelists (`page = nullptr` → always `newclasspage`
+via frealloc). Our pages are self-consistent; frees still link into
+the ignored lists within our own allocations. Pages leak for the
+session (acceptable for attach/testing; refine once the true
+freepages/freegcopages offsets are pinned from a global dump).
+
 ### 8.12 Load-stage fault persists (RVA 0x28B39) -> in-loader hooks
 
 After the Proto port, attach still crashed at `stage=load` (new RIP

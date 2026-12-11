@@ -324,7 +324,11 @@ static void freeclasspage(lua_State* L, lua_Page** freepageset, lua_Page** pages
 static void* newblock(lua_State* L, int sizeClass)
 {
     global_State* g = L->global;
-    lua_Page* page = g->freepages[sizeClass];
+    // 0.750: freepages offset is unverified (client page lists may be
+    // permuted); never reuse them. Always allocate a fresh page via the
+    // slow path (pages leak for the session; free paths still link into
+    // the ignored lists harmlessly within our own allocations).
+    lua_Page* page = nullptr;
 
     // slow path: no page in the freelist, allocate a new one
     if (!page)
@@ -372,7 +376,8 @@ static void* newblock(lua_State* L, int sizeClass)
 static void* newgcoblock(lua_State* L, int sizeClass)
 {
     global_State* g = L->global;
-    lua_Page* page = g->freegcopages[sizeClass];
+    // 0.750: see newblock — freegcopages offset unverified; always fresh page.
+    lua_Page* page = nullptr;
 
     // slow path: no page in the freelist, allocate a new one
     if (!page)
