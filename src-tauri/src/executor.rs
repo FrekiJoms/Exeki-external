@@ -451,11 +451,10 @@ fn attach_process_blocking(
     let payload = resource_or_dev(&app, "executor/exeki-payload.dll", "executor/build/Release/exeki-payload.dll")?;
     let profile = select_profile_for_version(&app, &process.client_version)?;
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let pipe_short = format!("exeki-{pid}-{stamp}");
+    // Deterministic per-PID pipe name: lets the injector's re-injection
+    // guard probe for an already-resident payload (the old per-attach
+    // timestamp suffix defeated it).
+    let pipe_short = format!("exeki-{pid}");
     let pipe_full = format!(r"\\.\pipe\{pipe_short}");
 
     // Register the session BEFORE any blocking work. Detach during injection

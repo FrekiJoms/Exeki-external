@@ -235,19 +235,25 @@ int wmain(int argc, wchar_t** argv) {
         // Re-injection guard: a payload from an earlier attach in this
         // process still owns the pipe; mapping a second copy crashes the
         // target inside bootstrap (observed PID 28276 third try,
-        // stage=Pending AV). Fail cleanly instead.
-        HANDLE existing = CreateFileW(full_pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (existing != INVALID_HANDLE_VALUE) {
-            CloseHandle(existing);
-            std::fprintf(stderr, "Exeki is already injected into PID %lu; detach first or restart Roblox.\n",
-                         static_cast<unsigned long>(pid));
-            return 4;
-        }
-        const DWORD pipe_error = GetLastError();
-        if (pipe_error != ERROR_FILE_NOT_FOUND && pipe_error != ERROR_PATH_NOT_FOUND) {
-            std::fprintf(stderr, "Exeki pipe already exists for PID %lu (error %lu); detach first or restart Roblox.\n",
-                         static_cast<unsigned long>(pid), static_cast<unsigned long>(pipe_error));
-            return 4;
+        // stage=Pending AV). Fail cleanly instead. Probe the passed
+        // name and the deterministic exeki-<pid> name (older hosts used
+        // a per-attach timestamp suffix).
+        const std::wstring deterministic = L"\\\\.\\pipe\\exeki-" + std::to_wstring(pid);
+        const std::wstring* probes[2] = {&full_pipe, &deterministic};
+        for (const std::wstring* probe : probes) {
+            HANDLE existing = CreateFileW(probe->c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (existing != INVALID_HANDLE_VALUE) {
+                CloseHandle(existing);
+                std::fprintf(stderr, "Exeki is already injected into PID %lu; detach first or restart Roblox.\n",
+                             static_cast<unsigned long>(pid));
+                return 4;
+            }
+            const DWORD pipe_error = GetLastError();
+            if (pipe_error != ERROR_FILE_NOT_FOUND && pipe_error != ERROR_PATH_NOT_FOUND) {
+                std::fprintf(stderr, "Exeki pipe already exists for PID %lu (error %lu); detach first or restart Roblox.\n",
+                             static_cast<unsigned long>(pid), static_cast<unsigned long>(pipe_error));
+                return 4;
+            }
         }
     }
 

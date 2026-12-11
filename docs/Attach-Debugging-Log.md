@@ -452,6 +452,20 @@ recorded: re-injection into an already-injected process AVs during
 bootstrap (stage=Pending) — injector now pre-flights the
 `exeki-<pid>` pipe and fails cleanly (see `main.cpp`).
 
+### 8.16 Deterministic pipe name + guard probe (PID 25584 multi-inject)
+
+Three attach attempts landed in one process (25584): the first died in
+discovery (thread terminated), the second (main-resolved build) reached
+`load ok` then the clean `task` error, the third bootstrap'd a second
+payload copy and stalled. Root enabler: pipe names were per-attach
+random (`exeki-<pid>-<timestamp>`), so the injector guard probed a
+name that never exists yet. Host now uses deterministic
+`exeki-<pid>`; injector probes both the passed name and the
+deterministic name. Note the tmname fix (6b2a6ab) was still untested at
+that point — the sessions above ran pre-fix builds (guard absence
+proves it). Fresh-process attach on the fixed build is the decisive
+test.
+
 ### 8.11 Load-stage fault -> Proto port (PID 13548 census)
 
 Next fault: `stage=load`, RIP RVA `0x1E737` (anchor/configure/sandbox
