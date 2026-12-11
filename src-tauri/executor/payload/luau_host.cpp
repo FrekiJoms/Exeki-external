@@ -881,10 +881,15 @@ lua_State* scan_for_lua_state(uint64_t script_context, const std::function<void(
                                 read_state_snapshot(maincand, buf, sizeof(buf)) &&
                                 header_ok_snapshot(buf, sizeof(buf)) &&
                                 holder_thread_ok(buf, sizeof(buf), script_context)) {
-                                if (lua_State* mainstate = accept_candidate_snapshot(maincand, buf, sizeof(buf), script_context)) return mainstate;
+                                if (lua_State* mainstate = accept_candidate_snapshot(maincand, buf, sizeof(buf), script_context)) {
+                                    emit("status", "", "initializing: main thread resolved via registry");
+                                    return mainstate;
+                                }
+                                emit("status", "", "initializing: main thread resolved via registry (unvalidated layout)");
                                 g_found_pump_compatible = false;
                                 return reinterpret_cast<lua_State*>(maincand);
                             }
+                            emit("status", "", "initializing: registry main-thread resolution failed, using holder thread");
                             if (!read_state_snapshot(cand, buf, sizeof(buf))) continue;
                             if (lua_State* found = accept_candidate_snapshot(cand, buf, sizeof(buf), script_context)) return found;
                             holder_thread_ok(buf, sizeof(buf), script_context);
