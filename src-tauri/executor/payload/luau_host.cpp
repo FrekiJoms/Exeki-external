@@ -1637,13 +1637,16 @@ bool schedule_pump(lua_State* L, std::string& error) {
     emit("status", "", "initializing: pump step configure ok");
     set_thread_capabilities(T);
     luaL_sandboxthread(T);
-    g_pump_stage = "load";
+    g_pump_stage = "setglobals";
     emit("status", "", "initializing: pump step sandbox ok");
 
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
 
+    g_pump_stage = "compile";
     const std::string bytecode = compile_chunk(pump_source);
+    g_pump_stage = "load";
+    emit("status", "", "initializing: pump step compile ok");
     const int load_status = luau_load(T, "=exeki-boot", bytecode.data(), bytecode.size(), 0);
     lua_settop(L, original_top);
     if (load_status != LUA_OK) {
