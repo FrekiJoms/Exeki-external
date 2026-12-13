@@ -710,3 +710,30 @@ bootstrap `pid=` lines) checked against source:
   with no error/fault line — the client died during `find_lua_state`
   before the pump VEH installs (`luau_host.cpp:1758`), so scan-phase
   faults are invisible. Install the pump VEH at warmup entry.
+
+### 8.10 Task-library copy fix + pump VEH disarm (post-§8.9)
+
+Implemented the §8.9 fixes in `payload/luau_host.cpp`:
+
+- **`ensure_task_global(root, T, probe)`**: fast-path `lua_getglobal`
+  on T; fallback raw-scans root gt hash nodes comparing TString
+  content (`raw_find_gt_string`, bypassing vendored-vs-client interning
+  identity) and copies the `task` table into T's gt under the
+  vendored-interned key via `lua_setglobal`. Wired into
+  `schedule_closure` (both pump `spawn` and run `defer` paths) and
+  pre-applied in `schedule_pump` with a discriminator emit:
+  `task probe root_direct=<table|missing> ensure=<direct|copied|raw-missing|raw-not-table|copy-failed|no-root-gt|stack-full>`.
+  `root_direct=table` + `ensure=copied` proves interning/proxy miss;
+  `raw-missing` proves the registry mainthread gt is not the game VM
+  gt — the next live attach's payload log settles which. The error
+  string now carries `(probe=…)` on failure.
+- **Pump VEH hygiene**: installed once at warmup entry
+  (`stage=scan`, so scan-phase faults are recorded), and
+  `disarm_pump_faults()` runs on every failure exit (layout gate,
+  schedule failure, deadline, shutdown) — success keeps
+  `stage=runtime` armed. Spawn-stage misattribution from §8.9 is gone.
+
+Not built locally (no MSVC/CMake on this machine); CI is the first real
+build. Next live attach: expect `task probe … ensure=copied|direct`
+followed by `pump step load ok` → `ready` if the interning theory
+holds; `ensure=raw-missing` redirects to registry-gt identity instead.

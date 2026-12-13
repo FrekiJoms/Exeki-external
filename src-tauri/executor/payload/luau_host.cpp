@@ -350,12 +350,92 @@ std::string compile_chunk(const std::string& source) {
     return Luau::compile(source, options, {}, &encoder);
 }
 
+// Raw gt hash-node scan by key CONTENT. lua_getglobal interns the name in
+// the vendored stringtable; a client-created key ("task" in the main gt)
+// is a different TString object, so pointer-identity table lookup can
+// miss a global that is plainly present (the deterministic pump failure
+// through PID 17616: load ok, then task lookup miss). Scanning nodes and
+// comparing TString bytes sidesteps interning entirely.
+bool raw_find_gt_string(LuaTable* table, const char* want, TValue& out) {
+    if (!table || !want) return false;
+    if (table->lsizenode == 0 || table->lsizenode > 24) return false;
+    LuaNode* nodes = table->node;
+    if (!nodes || nodes == reinterpret_cast<LuaNode*>(Offsets::Luau::LuaH_DummyNode)) return false;
+    const size_t count = static_cast<size_t>(sizenode(table));
+    if (!readable(reinterpret_cast<uint64_t>(nodes), count * sizeof(LuaNode))) return false;
+    const size_t want_len = std::strlen(want);
+    for (size_t index = 0; index < count; ++index) {
+        LuaNode* node = &nodes[index];
+        if (node->key.tt != LUA_TSTRING) continue;
+        TString* ts = &node->key.value.gc->ts;
+        if (!ts || ts->len != want_len || ts->len > 4096) continue;
+        if (!readable(reinterpret_cast<uint64_t>(ts->data), want_len)) continue;
+        if (std::memcmp(ts->data, want, want_len) == 0) {
+            out = node->val;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Ensures T has a usable "task" global. Fast path: normal lookup (works
+// when the sandboxed proxy __index chain reaches a root gt whose "task"
+// key the vendored interner can hit). Fallback: raw-find the table in the
+// root gt and copy it into T's gt under the vendored-interned key — this
+// fixes both schedule_closure and the pump chunk's own task.* GETGLOBALs,
+// whose constants are interned by luau_load through the same strt.
+bool ensure_task_global(lua_State* root, lua_State* thread, std::string* probe) {
+    lua_getglobal(thread, "task");
+    const bool direct = lua_istable(thread, -1);
+    lua_pop(thread, 1);
+    if (direct) {
+        if (probe) *probe = "direct";
+        return true;
+    }
+    if (!root || !root->gt) {
+        if (probe) *probe = "no-root-gt";
+        return false;
+    }
+    TValue value;
+    std::memset(&value, 0, sizeof(value));
+    if (!raw_find_gt_string(root->gt, "task", value)) {
+        if (probe) *probe = "raw-missing";
+        return false;
+    }
+    if (value.tt != LUA_TTABLE) {
+        if (probe) *probe = "raw-not-table";
+        return false;
+    }
+    if (thread->top >= thread->stack_last) {
+        if (probe) *probe = "stack-full";
+        return false;
+    }
+    *thread->top++ = value;
+    lua_setglobal(thread, "task");
+    lua_getglobal(thread, "task");
+    const bool copied = lua_istable(thread, -1);
+    lua_pop(thread, 1);
+    if (probe) *probe = copied ? "copied" : "copy-failed";
+    return copied;
+}
+
 bool schedule_closure(lua_State* T, const char* field, std::string& error) {
     lua_getglobal(T, "task");
     if (!lua_istable(T, -1)) {
         lua_pop(T, 1);
-        error = "Roblox's task library is not available on this thread.";
-        return false;
+        // Sandboxed proxy gt missed "task" (interning mismatch or broken
+        // __index chain): copy it in from the root gt and retry once.
+        std::string probe;
+        if (!ensure_task_global(g_root, T, &probe)) {
+            error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
+            return false;
+        }
+        lua_getglobal(T, "task");
+        if (!lua_istable(T, -1)) {
+            lua_pop(T, 1);
+            error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
+            return false;
+        }
     }
     lua_getfield(T, -1, field);
     if (!lua_isfunction(T, -1)) {
@@ -1610,6 +1690,16 @@ int l_pump(lua_State* L) {
 // %TEMP%\exeki-fault.log before the process dies.
 const char* g_pump_stage = "";
 volatile bool g_pump_fault_active = false;
+bool g_pump_veh_installed = false;
+
+// Disarm on every warmup failure exit. Without this the permanent VEH
+// stayed active with stage frozen at "spawn", so the next unrelated
+// in-game C++ exception was logged as a pump spawn fault (fault-log
+// noise through PID 17616, wrong tid/stage attribution).
+void disarm_pump_faults() {
+    g_pump_fault_active = false;
+    g_pump_stage = "";
+}
 
 LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     if (!g_pump_fault_active || !info || !info->ExceptionRecord || !info->ContextRecord) {
@@ -1678,6 +1768,21 @@ bool schedule_pump(lua_State* L, std::string& error) {
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
 
+    // Discriminator for the task-library miss (see ensure_task_global):
+    // root_direct=table + ensure=copied proves interning/proxy mismatch;
+    // root_direct=missing + ensure=raw-missing proves the registry
+    // mainthread gt is not the game VM gt. Logged every pump schedule.
+    {
+        lua_getglobal(L, "task");
+        const bool root_task_direct = lua_istable(L, -1);
+        lua_pop(L, 1);
+        std::string task_probe;
+        ensure_task_global(L, T, &task_probe);
+        emit("status", "",
+             std::string("initializing: task probe root_direct=") +
+                 (root_task_direct ? "table" : "missing") + " ensure=" + task_probe);
+    }
+
     g_pump_stage = "compile";
     const std::string bytecode = compile_chunk(pump_source);
     g_pump_stage = "load";
@@ -1715,6 +1820,16 @@ void warmup_loop() {
     // checked the deadline between attempts, producing 145s hangs).
     g_warmup_deadline = deadline;
     g_warmup_deadline_set = true;
+    // Install the pump VEH at warmup entry (stage=scan) so faults during
+    // find_script_context/find_lua_state are recorded too — previously
+    // the handler only installed at schedule_pump, and scan-phase deaths
+    // (e.g. PID 12396 stopping at attempt 5) left no trace at all.
+    g_pump_stage = "scan";
+    g_pump_fault_active = true;
+    if (!g_pump_veh_installed) {
+        AddVectoredExceptionHandler(1, pump_fault_handler);
+        g_pump_veh_installed = true;
+    }
     clock::time_point last_heartbeat = started_at;
     int attempt = 0;
     emit("status", "", "initializing: locating ScriptContext/Lua state...");
@@ -1748,6 +1863,7 @@ void warmup_loop() {
                              "), but it does not validate against the vendored VM headers' layout. "
                              "Refusing to schedule the pump on a mismatched layout (it would corrupt the client). "
                              "Port vendor/luau VM/src/lstate.h + global_State/mainthread to the offsets above and reattach.");
+                    disarm_pump_faults();
                     return;
                 }
                 emit("status", "", "initializing: scheduling Lua pump...");
@@ -1756,7 +1872,9 @@ void warmup_loop() {
                 std::string error;
                 g_pump_stage = "newthread";
                 g_pump_fault_active = true;
-                AddVectoredExceptionHandler(1, pump_fault_handler);  // permanent: also captures later client-thread faults from our pump
+                // VEH installed once at warmup entry (stage=scan); kept
+                // armed at stage=runtime after success to capture later
+                // client-thread faults from our pump.
                 const bool pumped = schedule_pump(state, error);
                 if (pumped) {
                     g_pump_stage = "runtime";
@@ -1765,6 +1883,7 @@ void warmup_loop() {
                     return;
                 }
                 g_root = nullptr;
+                disarm_pump_faults();
                 emit("status", "", std::string("error: ") + error);
                 return;
             }
@@ -1787,12 +1906,16 @@ void warmup_loop() {
         if (now >= deadline) {
             emit("status", "",
                  "error: could not locate the Roblox Lua state. Join a game and attach again.");
+            disarm_pump_faults();
             return;
         }
         for (int tick = 0; tick < 20 && !g_shutdown.load(); ++tick) {
             Sleep(50);
         }
     }
+    // Shutdown exit (g_shutdown set while scanning): disarm so leftover
+    // stage/active state cannot misattribute later in-game exceptions.
+    disarm_pump_faults();
 }
 
 }  // namespace
