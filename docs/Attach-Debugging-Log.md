@@ -748,21 +748,20 @@ ABI were not independently verified by that probe.
 
 Source trace: `schedule_pump` creates T, calls `luaL_sandboxthread(T)`,
 then compiles and loads a chunk whose global access is `task.spawn`.
-`lua_getglobal` is `lua_getfield(L, LUA_GLOBALSINDEX, ...)`;
-`pseudo2addr` maps `LUA_GLOBALSINDEX` to `L->gt`. The vendored VM's
-`luaH_getstr` uses the vendored `TString::hash` and pointer identity.
-`ensure_task_global` only tests `lua_getglobal(T, "task")` after attempting
-to copy through that same lookup API. Therefore a `copied` report is not
-proof that either L or T resolves the game task table. The current evidence
-does not establish whether the root-state selection, sandbox gt, or
-client-specific table/hash layout is responsible.
+`luaL_sandboxthread` creates a proxy gt with the root gt as `__index`.
+`lua_getglobal` resolves through the thread's gt, and the vendored VM's
+`luaH_getstr` uses vendored `TString::hash` plus pointer identity.
+The prior helper's write/readback used that same VM API, so its `copied`
+result was not independent confirmation.
 
-Correction made: removed the unsupported conclusion that `copied` proves
-the interning theory and removed the helper's reliance on a blind write into
-client global/hash storage. The probe now emits the root API lookup, a
-read-only root-gt key-content/value-type scan, and pump-thread API lookup
-separately. It fails closed with the actual lookup error. This is diagnostic
-containment, not a repair of task scheduling.
+Change made: helper keeps the raw root table scan read-only, reports the
+distinct sandbox gt, and attempts to bind the already-found task TValue in
+the pump proxy through `lua_setglobal`, leaving the root gt untouched. It
+then retries the proxy lookup. This is a narrowly scoped test of the
+documented proxy design, not a confirmed root-cause fix; `lua_setglobal`
+still uses the vendored VM's table/hash path and a live result is required.
+The probe reports root API lookup, root raw key/value type, pump lookup,
+and setter/readback outcome separately.
 
 The crash James reports is not established by these three log sessions:
 each warmup returns after the scheduling error, and no matching new fault
@@ -770,8 +769,9 @@ line appears in the inspected fault-log tail. The exact crash PID and
 corresponding fault record remain unknown. Do not treat the older
 `pump-fault` records as matching evidence.
 
-Verification: source trace and current logs inspected; no local MSVC,
-CMake, or Cargo toolchain is available, so this change has not been built
-or live-tested. Next evidence required: a fresh attach's
-`task probe root_direct=… root_raw=… thread_direct=… ensure=…` line, plus
-the exact PID and a new fault-log entry if Roblox exits.
+Verification at this edit: source trace and current logs inspected; no
+local MSVC, CMake, or Cargo toolchain is available, so the code change has
+not been built or live-tested. Next evidence required: a fresh attach's
+`task probe root_direct=… root_raw=… thread_direct=… ensure=…` line, then
+check whether it reaches `pump step load ok`/`ready` or emits a new error.
+If Roblox exits, capture its exact PID and matching new fault-log entry.

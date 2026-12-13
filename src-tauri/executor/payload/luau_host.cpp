@@ -396,6 +396,8 @@ bool raw_find_gt_string(LuaTable* table, const char* want, TValue& out, bool* is
 
         uint8_t value_tag = 0;
         if (!read_value(node + 12, value_tag)) continue;
+        // The node's first TValue is a candidate; classify it using its
+        // separately read tag, not the vendored TValue tag member.
         std::memcpy(&out, value_words, sizeof(out));
         if (is_table) *is_table = value_tag == LUA_TTABLE;
         return true;
@@ -432,22 +434,38 @@ bool ensure_task_global(lua_State* root, lua_State* thread, std::string* probe) 
         if (probe) *probe = "raw-not-table";
         return false;
     }
-    // The raw root lookup confirms a task table exists, but it does not
-    // establish why this thread's normal lookup misses. Do not mutate client
-    // globals based on an unproven sandbox or hash-layout assumption.
-    if (probe) {
-        *probe = thread->gt == root->gt ? "root-gt-lookup-miss"
-                                        : (thread->gt->readonly ? "distinct-gt-readonly" : "distinct-gt");
+    // `luaL_sandboxthread` installs the original gt as __index of this proxy.
+    // The proxy should inherit task, so a miss is an ABI/proxy anomaly. The
+    // guarded setter attempts an explicit local binding without changing root.
+    if (thread->gt == root->gt) {
+        if (probe) *probe = "root-gt-lookup-miss";
+        return false;
     }
-    return false;
+    if (thread->gt->readonly) {
+        if (probe) *probe = "distinct-gt-readonly";
+        return false;
+    }
+    if (thread->top >= thread->stack_last) {
+        if (probe) *probe = "stack-full";
+        return false;
+    }
+    *thread->top++ = value;
+    lua_setglobal(thread, "task");
+    lua_getglobal(thread, "task");
+    const bool copied = lua_istable(thread, -1);
+    lua_pop(thread, 1);
+    if (probe) {
+        *probe = copied ? "copied" : "proxy-write-missed";
+    }
+    return copied;
 }
 
 bool schedule_closure(lua_State* T, const char* field, std::string& error) {
     lua_getglobal(T, "task");
     if (!lua_istable(T, -1)) {
         lua_pop(T, 1);
-        // Normal task lookup missed. Diagnose the root value without changing
-        // either global environment.
+        // Normal task lookup missed. Copy the confirmed root task table into
+        // the sandbox proxy and retry.
         std::string probe;
         if (!ensure_task_global(g_root, T, &probe)) {
             error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
