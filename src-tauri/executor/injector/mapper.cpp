@@ -33,6 +33,60 @@ void append_u64(std::vector<uint8_t>& buffer, uint64_t value) {
     for (int index = 0; index < 8; ++index) buffer.push_back(static_cast<uint8_t>((value >> (index * 8)) & 0xFF));
 }
 
+bool query_page_protection(HANDLE process, uint64_t address, DWORD& protection) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &info, sizeof(info))) {
+        protection = 0;
+        return false;
+    }
+    if (info.State != MEM_COMMIT) {
+        protection = 0;
+        return false;
+    }
+    protection = info.Protect;
+    return true;
+}
+
+bool is_executable_protection(DWORD protection) {
+    // Strip modifiers (PAGE_GUARD/PAGE_NOCACHE/...); the base protection is
+    // the low byte. PAGE_NOACCESS (0x01) must never count as executable.
+    const DWORD base = protection & 0xFF;
+    return base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+// Locates a named section in a remote module by RVA range. Used to keep
+// Hyperion (.byfron) code ranges out of hijack-candidate selection: in a
+// live client the watchdog's own threads execute inside the player image,
+// so "RIP inside RobloxPlayerBeta.exe" alone ranks them first.
+bool remote_section_range(HANDLE process, uint64_t base, std::string_view name, uint64_t& begin, uint64_t& end) {
+    begin = 0;
+    end = 0;
+    std::string error;
+    IMAGE_DOS_HEADER dos{};
+    if (!read_remote(process, base, &dos, sizeof(dos), error) || dos.e_magic != IMAGE_DOS_SIGNATURE) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!read_remote(process, base + static_cast<uint64_t>(dos.e_lfanew), &nt, sizeof(nt), error) ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const uint64_t table = base + static_cast<uint64_t>(dos.e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    const uint32_t count = std::min<uint32_t>(nt.FileHeader.NumberOfSections, 96);
+    for (uint32_t index = 0; index < count; ++index) {
+        IMAGE_SECTION_HEADER section{};
+        if (!read_remote(process, table + index * sizeof(section), &section, sizeof(section), error)) return false;
+        char raw[IMAGE_SIZEOF_SHORT_NAME + 1]{};
+        memcpy(raw, section.Name, IMAGE_SIZEOF_SHORT_NAME);
+        const std::string_view section_name(raw, strnlen(raw, IMAGE_SIZEOF_SHORT_NAME));
+        if (section_name != name) continue;
+        const uint32_t span = std::max(section.Misc.VirtualSize, section.SizeOfRawData);
+        begin = base + section.VirtualAddress;
+        end = begin + span;
+        return span != 0;
+    }
+    return false;
+}
+
 std::string read_local_string(const pe::Image& image, uint32_t rva, size_t limit = 512) {
     uint32_t offset = 0;
     if (!pe::file_offset(image, rva, 1, offset)) return {};
@@ -266,7 +320,14 @@ std::vector<ThreadInfo> snapshot_threads(DWORD pid) {
 // etc.) has a stack/register state unsuited to forced redirection and crashes/freezes;
 // a thread currently executing inside RobloxPlayerBeta.exe is the viable candidate.
 // Suspends each candidate briefly to read its RIP; state is restored before returning.
-std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& modules) {
+//
+// Live-game refinement (AV at stub stage on PID 1756): "RIP inside the
+// player image" also matches Hyperion's own threads, which execute in the
+// image's .byfron section and self-monitor for exactly this kind of
+// redirection -- hijacking one gets the client killed. In a live session
+// those watchdog threads are hot (RIP in .byfron), so rank by section:
+// game code in the player image/DLL first, Hyperion threads last.
+std::vector<DWORD> select_threads(HANDLE process, DWORD pid, const std::vector<RemoteModule>& modules) {
     std::vector<ThreadInfo> threads = snapshot_threads(pid);
     if (threads.empty()) return {};
 
@@ -274,14 +335,39 @@ std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& mo
         return left.created < right.created;
     });
 
-    const RemoteModule* player = find_module(modules, "robloxplayerbeta.exe");
-    const uint64_t player_begin = player ? player->base : 0;
-    const uint64_t player_end = player ? player->base + player->size : 0;
+    const RemoteModule* player_exe = find_module(modules, "robloxplayerbeta.exe");
+    const RemoteModule* player_dll = find_module(modules, "robloxplayerbeta.dll");
+    const RemoteModule* ntdll = find_module(modules, "ntdll.dll");
+
+    struct Range {
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        bool contains(uint64_t address) const { return begin && address >= begin && address < end; }
+    };
+    Range byfron_exe;
+    Range byfron_dll;
+    if (player_exe) remote_section_range(process, player_exe->base, ".byfron", byfron_exe.begin, byfron_exe.end);
+    if (player_dll) remote_section_range(process, player_dll->base, ".byfron", byfron_dll.begin, byfron_dll.end);
+
+    auto in_module = [](const RemoteModule* module, uint64_t address) {
+        return module && address >= module->base && address < module->base + module->size;
+    };
+    auto in_player = [&](uint64_t address) {
+        return in_module(player_exe, address) || in_module(player_dll, address);
+    };
+    auto in_byfron = [&](uint64_t address) {
+        return byfron_exe.contains(address) || byfron_dll.contains(address);
+    };
 
     struct Scored {
         DWORD id = 0;
         uint64_t rip = 0;
-        bool in_player = false;
+        uint64_t start = 0;
+        bool rip_in_player = false;
+        bool start_in_player = false;
+        bool rip_in_byfron = false;
+        bool start_in_byfron = false;
+        bool rip_in_ntdll = false;
         size_t order = 0;
     };
     std::vector<Scored> scored;
@@ -291,6 +377,9 @@ std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& mo
         Scored entry;
         entry.id = threads[index].id;
         entry.order = index;
+        entry.start = threads[index].start;
+        entry.start_in_player = in_player(entry.start);
+        entry.start_in_byfron = in_byfron(entry.start);
         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.id);
         if (thread) {
             if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
@@ -298,7 +387,9 @@ std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& mo
                 ctx.ContextFlags = CONTEXT_CONTROL;
                 if (GetThreadContext(thread, &ctx)) {
                     entry.rip = ctx.Rip;
-                    entry.in_player = player && entry.rip >= player_begin && entry.rip < player_end;
+                    entry.rip_in_player = in_player(entry.rip);
+                    entry.rip_in_byfron = in_byfron(entry.rip);
+                    entry.rip_in_ntdll = in_module(ntdll, entry.rip);
                 }
                 ResumeThread(thread);
             }
@@ -307,15 +398,25 @@ std::vector<DWORD> select_threads(DWORD pid, const std::vector<RemoteModule>& mo
         scored.push_back(entry);
     }
 
-    std::sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
-        if (a.in_player != b.in_player) return a.in_player > b.in_player;
+    auto tier = [](const Scored& entry) {
+        if (entry.rip_in_byfron || entry.start_in_byfron) return 4; // Hyperion-owned
+        if (entry.rip_in_player && entry.start_in_player) return 0; // game thread in game code
+        if (entry.rip_in_player) return 1;
+        if (entry.rip && !entry.rip_in_ntdll) return 2; // other user modules
+        if (entry.rip_in_ntdll) return 3; // parked in a wait/syscall stub
+        return 2; // RIP probe failed; mid-rank fallback
+    };
+    std::sort(scored.begin(), scored.end(), [&](const Scored& a, const Scored& b) {
+        const int tier_a = tier(a);
+        const int tier_b = tier(b);
+        if (tier_a != tier_b) return tier_a < tier_b;
         return a.order < b.order;
     });
 
     std::vector<DWORD> candidates;
     candidates.reserve(scored.size());
     for (const Scored& entry : scored) {
-        // Keep every thread as a fallback (oldest included), best RIP first.
+        // Keep every thread as a fallback (oldest included), best tier first.
         candidates.push_back(entry.id);
     }
     return candidates;
@@ -357,6 +458,15 @@ std::vector<uint8_t> build_stub(uint64_t image_base, uint64_t args_base, uint64_
     // mov dword ptr [rax], Running
     stub.insert(stub.end(), {0xC7, 0x00}); append_u32(stub, kStatusRunning);
 
+    // Second sentinel immediately before the call: a crash observed at
+    // StubCallingBootstrap faulted on `call bootstrap` itself (target page
+    // not executable / bad address), whereas Running means it died in the
+    // stub prologue above.
+    // mov rax, status
+    stub.insert(stub.end(), {0x48, 0xB8}); append_u64(stub, status);
+    // mov dword ptr [rax], StubCallingBootstrap
+    stub.insert(stub.end(), {0xC7, 0x00}); append_u32(stub, static_cast<uint32_t>(PayloadStatus::StubCallingBootstrap));
+
     // call ExekiBootstrap(image_base, args)
     stub.insert(stub.end(), {0x48, 0xB9}); append_u64(stub, image_base); // mov rcx, image_base
     stub.insert(stub.end(), {0x48, 0xBA}); append_u64(stub, args_base);  // mov rdx, args
@@ -380,9 +490,9 @@ std::vector<uint8_t> build_stub(uint64_t image_base, uint64_t args_base, uint64_
 }
 
 bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, LaunchArgs& args, bool suspend_all,
-                   std::string& error) {
+                   const uint8_t* expected_bootstrap, size_t expected_bootstrap_size, std::string& error) {
     const DWORD pid = GetProcessId(process);
-    const std::vector<DWORD> candidates = select_threads(pid, modules);
+    const std::vector<DWORD> candidates = select_threads(process, pid, modules);
     if (candidates.empty()) {
         error = "No suitable target thread was found.";
         return false;
@@ -518,22 +628,75 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
             resume_others();
             continue;
         }
+
+        // Pre-flight, microseconds before the victim runs: verify the
+        // bootstrap entry page is STILL executable and still holds the
+        // bytes we mapped. In a live Hyperion client the section protects
+        // applied during mapping may have failed or been reverted by the
+        // watchdog between then and now; resuming the hijack anyway calls
+        // into a non-executable/tampered page and AVs the whole client at
+        // the stub's `call bootstrap` (observed: stage=Running,
+        // exit_code=0xC0000005, fault fields zero). Aborting here restores
+        // the victim untouched -- the client survives, the error says why.
+        {
+            DWORD bootstrap_protect = 0;
+            DWORD stub_protect = 0;
+            bool executable = query_page_protection(process, args.bootstrap, bootstrap_protect) &&
+                              is_executable_protection(bootstrap_protect) &&
+                              query_page_protection(process, remote_stub, stub_protect) &&
+                              is_executable_protection(stub_protect);
+            bool bytes_match = true;
+            if (executable && expected_bootstrap && expected_bootstrap_size) {
+                std::array<uint8_t, 64> seen{};
+                const size_t check_size = std::min<size_t>(expected_bootstrap_size, seen.size());
+                std::string ignored;
+                bytes_match = read_remote(process, args.bootstrap, seen.data(), check_size, ignored) &&
+                              std::memcmp(seen.data(), expected_bootstrap, check_size) == 0;
+            }
+            if (!executable || !bytes_match) {
+                char detail[384]{};
+                std::snprintf(detail, sizeof(detail),
+                              "Refusing to resume hijacked thread: bootstrap at 0x%llX protect=0x%X stub protect=0x%X "
+                              "bytes_match=%d. The mapped payload page is not executable as written or was reverted "
+                              "(Hyperion tamper check?); aborting before the call so the client is not crashed.",
+                              (unsigned long long)args.bootstrap, bootstrap_protect, stub_protect,
+                              bytes_match ? 1 : 0);
+                (void)SetThreadContext(thread, reinterpret_cast<CONTEXT*>(context_storage));
+                ResumeThread(thread);
+                resume_others();
+                error = detail;
+                return false;
+            }
+        }
         ResumeThread(thread);
 
-        uint64_t cached_fault_code = 0, cached_fault_addr = 0, cached_fault_rva = 0;
+        uint64_t cached_fault_code = 0, cached_fault_addr = 0, cached_fault_rva = 0, cached_fault_stage = 0;
         const auto deadline = GetTickCount64() + 2500;
         uint32_t observed = pending;
+        // Last status successfully read. A failed ReadProcessMemory during
+        // teardown previously overwrote `observed` with Pending, masking
+        // the real stage; keep the last good value for exit diagnostics.
+        uint32_t last_observed = pending;
+        bool last_read_ok = false;
         for (;;) {
-            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(remote_status), &observed, sizeof(observed), nullptr)) {
-                observed = pending;
+            uint32_t current = pending;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(remote_status), &current, sizeof(current), nullptr)) {
+                observed = current;
+                last_observed = current;
+                last_read_ok = true;
+            } else {
+                observed = last_observed;
+                last_read_ok = false;
             }
             {
                 // Cache fault fields while the target is still alive; after
                 // an exit-crash the args block is unreadable (all zeros).
-                uint64_t fc = 0, fa = 0, fr = 0;
-                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fc, sizeof(fc), last_error_text) && fc) cached_fault_code = fc;
-                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fa, sizeof(fa), last_error_text) && fa) cached_fault_addr = fa;
-                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fr, sizeof(fr), last_error_text) && fr) cached_fault_rva = fr;
+                std::string ignored;
+                uint64_t fc = 0, fa = 0, fr = 0, fs = 0;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fc, sizeof(fc), ignored) && fc) cached_fault_code = fc;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fa, sizeof(fa), ignored) && fa) cached_fault_addr = fa;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fr, sizeof(fr), ignored) && fr) cached_fault_rva = fr;
+                if (read_remote(process, args.args_base + offsetof(LaunchArgs, fault_stage), &fs, sizeof(fs), ignored) && fs) cached_fault_stage = fs;
             }
             const bool progress = (observed == kStatusPending || observed == kStatusRunning || (observed >= 7 && observed <= 64));
             if (!progress) break;
@@ -543,6 +706,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                 switch (observed) {
                     case static_cast<uint32_t>(PayloadStatus::Pending): stage = "Pending"; break;
                     case static_cast<uint32_t>(PayloadStatus::Running): stage = "Running(stub entered, bootstrap not yet reported)"; break;
+                    case static_cast<uint32_t>(PayloadStatus::StubCallingBootstrap): stage = "StubCallingBootstrap(call to ExekiBootstrap in flight)"; break;
                     case 7: stage = "BootstrapEntered"; break;
                     case 8: stage = "TlsReady"; break;
                     case 9: stage = "CrtInit"; break;
@@ -561,15 +725,19 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                     default: stage = "failure-code"; break;
                 }
                 uint64_t fault_code = cached_fault_code, fault_rva = cached_fault_rva, fault_addr = cached_fault_addr;
+                uint64_t fault_stage = cached_fault_stage;
                 // Best-effort final read (process may already be gone; the
                 // payload also appends to %TEMP%\exeki-fault.log).
-                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fault_code, sizeof(fault_code), last_error_text);
-                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fault_addr, sizeof(fault_addr), last_error_text);
-                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fault_rva, sizeof(fault_rva), last_error_text);
-                char faultbuf[256]{};
+                std::string ignored;
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_code), &fault_code, sizeof(fault_code), ignored);
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_address), &fault_addr, sizeof(fault_addr), ignored);
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_rva), &fault_rva, sizeof(fault_rva), ignored);
+                (void)read_remote(process, args.args_base + offsetof(LaunchArgs, fault_stage), &fault_stage, sizeof(fault_stage), ignored);
+                char faultbuf[320]{};
                 std::snprintf(faultbuf, sizeof(faultbuf),
-                              " fault_code=0x%llX fault_addr=0x%llX fault_rva=0x%llX",
-                              (unsigned long long)fault_code, (unsigned long long)fault_addr, (unsigned long long)fault_rva);
+                              " fault_code=0x%llX fault_addr=0x%llX fault_rva=0x%llX fault_stage=%llu%s",
+                              (unsigned long long)fault_code, (unsigned long long)fault_addr, (unsigned long long)fault_rva,
+                              (unsigned long long)fault_stage, last_read_ok ? "" : " status_read_failed_at_exit=1");
                 if (!fault_code && !fault_rva) {
                     const size_t used = std::strlen(faultbuf);
                     std::snprintf(faultbuf + used, sizeof(faultbuf) - used, "%s", " fault_log=%TEMP%\\exeki-fault.log");
@@ -585,20 +753,30 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                 resume_others();
                 last_error_text = "Timed out while waiting for the payload bootstrap (status=" + std::to_string(observed) + ").";
                 // Pending means the stub never executed; try another thread.
-                // Running means stub executed but bootstrap hung; no point trying more threads.
-                if (observed == kStatusRunning) {
+                // Running/StubCallingBootstrap means the stub executed but
+                // bootstrap hung; no point trying more threads.
+                if (observed == kStatusRunning ||
+                    observed == static_cast<uint32_t>(PayloadStatus::StubCallingBootstrap)) {
                     error = last_error_text;
                     return false;
                 }
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            // 2ms: bootstrap advances Running->...->CRT within a few ms;
+            // a 10ms poll could miss every intermediate stage on a crash.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         resume_others();
 
         if (observed == static_cast<uint32_t>(PayloadStatus::Ok)) {
+            DWORD early_exit = 0;
+            if (GetExitCodeProcess(process, &early_exit) && early_exit != STILL_ACTIVE) {
+                error = "Target process exited shortly after bootstrap reported Ok (exit_code=" +
+                        std::to_string(early_exit) + ").";
+                return false;
+            }
             control.owned = false;
             stack.owned = false;
             stub_page.owned = false;
@@ -730,12 +908,61 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
         return false;
     }
 
+    // Capture the bootstrap entry bytes exactly as mapped (post-reloc /
+    // post-IAT) for the hijack pre-flight read-back check.
+    std::array<uint8_t, 64> expected_bootstrap{};
+    size_t expected_bootstrap_size = 0;
+    if (static_cast<uint64_t>(bootstrap_rva) + expected_bootstrap.size() <= mapped.size()) {
+        memcpy(expected_bootstrap.data(), mapped.data() + bootstrap_rva, expected_bootstrap.size());
+        expected_bootstrap_size = expected_bootstrap.size();
+    }
+
     for (const pe::Section& section : image.sections) {
         if (section.virtual_size == 0 && section.raw_size == 0) continue;
         DWORD old = 0;
-        VirtualProtectEx(process, reinterpret_cast<LPVOID>(image_base + section.virtual_address),
-                         std::max<uint32_t>(section.virtual_size, section.raw_size),
-                         section_protection_wx(section.characteristics), &old);
+        // Checked: previously ignored. A failed protect left .text
+        // PAGE_READWRITE (non-executable); the hijack stub then AV'd on
+        // `call bootstrap` and took the whole live client down with
+        // 0xC0000005 at stage=Running. Fail cleanly here instead.
+        if (!VirtualProtectEx(process, reinterpret_cast<LPVOID>(image_base + section.virtual_address),
+                              std::max<uint32_t>(section.virtual_size, section.raw_size),
+                              section_protection_wx(section.characteristics), &old)) {
+            error = last_error(("VirtualProtectEx(section " + section.name + ")").c_str());
+            std::string ignored;
+            remote_free(process, image_base, ignored);
+            return false;
+        }
+        // Verify the requested protection actually took effect on the page
+        // holding the section start (guards against silent reverts).
+        DWORD actual = 0;
+        const DWORD wanted = section_protection_wx(section.characteristics) & 0xFF;
+        if (query_page_protection(process, image_base + section.virtual_address, actual) &&
+            (actual & 0xFF) != wanted && !(wanted == PAGE_EXECUTE_READ && (actual & 0xFF) == PAGE_EXECUTE_READWRITE)) {
+            char detail[256]{};
+            std::snprintf(detail, sizeof(detail),
+                          "Section %s protection reverted: wanted 0x%X, got 0x%X at 0x%llX (Hyperion?).",
+                          section.name.c_str(), wanted, actual & 0xFF,
+                          (unsigned long long)(image_base + section.virtual_address));
+            error = detail;
+            std::string ignored;
+            remote_free(process, image_base, ignored);
+            return false;
+        }
+    }
+
+    {
+        DWORD bootstrap_protect = 0;
+        if (!query_page_protection(process, image_base + bootstrap_rva, bootstrap_protect) ||
+            !is_executable_protection(bootstrap_protect)) {
+            char detail[256]{};
+            std::snprintf(detail, sizeof(detail),
+                          "Mapped bootstrap page at 0x%llX is not executable (protect=0x%X); refusing to hijack.",
+                          (unsigned long long)(image_base + bootstrap_rva), bootstrap_protect);
+            error = detail;
+            std::string ignored;
+            remote_free(process, image_base, ignored);
+            return false;
+        }
     }
 
     const pe::Section* pdata = find_section(image, ".pdata");
@@ -796,7 +1023,10 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
     if (!options.pipe_name.empty()) wcsncpy_s(args.pipe_name, options.pipe_name.c_str(), _TRUNCATE);
     if (!args.client_version[0]) strncpy_s(args.client_version, "unknown", _TRUNCATE);
 
-    if (!hijack_thread(process, modules, args, options.suspend_all, error)) return false;
+    if (!hijack_thread(process, modules, args, options.suspend_all, expected_bootstrap.data(),
+                       expected_bootstrap_size, error)) {
+        return false;
+    }
 
     if (options.erase_headers) {
         std::string header_error;

@@ -25,6 +25,11 @@ enum class PayloadStatus : uint32_t {
     TlsReady = 8,
     CrtDone = 9,
     StartCalled = 10,
+    // Written by the hijack stub immediately before `call ExekiBootstrap`.
+    // A crash observed at this status faults on the call itself (bootstrap
+    // page not executable / wrong address), distinct from Running (stub
+    // prologue) and BootstrapEntryAlive=20 (bootstrap body entered).
+    StubCallingBootstrap = 21,
     Running = 0xFFFFFFFE,
     Pending = 0xFFFFFFFF,
 };

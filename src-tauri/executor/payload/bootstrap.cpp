@@ -63,7 +63,11 @@ LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
         g_fault.args->fault_code = code;
         g_fault.args->fault_address = rip;
         g_fault.args->fault_rva = rva;
-        g_fault.args->fault_stage = 19;
+        // Record the bootstrap status actually in effect at the fault
+        // (handler now installs at entry, stages 7..19 all reachable).
+        g_fault.args->fault_stage = (g_fault.args->status)
+            ? *reinterpret_cast<volatile uint32_t*>(g_fault.args->status)
+            : 19;
     }
     g_fault.active = false;
     // Durable record: the args block dies with the process (injector reads
@@ -113,6 +117,16 @@ LONG CALLBACK fault_handler(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Removes the vectored handler on every return path after early
+// installation (TLS failure, cookie check, CRT failure, success). Local
+// destructor runs on ordinary returns even under /EHs-c-.
+struct VehGuard {
+    PVOID handle = nullptr;
+    ~VehGuard() {
+        if (handle) RemoveVectoredExceptionHandler(handle);
+    }
+};
+
 void set_status(exeki::LaunchArgs* args, exeki::PayloadStatus status) {
     if (!args || !args->status) return;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(args->status), static_cast<LONG>(status));
@@ -141,6 +155,18 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     }
     set_status(args, static_cast<exeki::PayloadStatus>(20)); // BootstrapEntryAlive
     set_status(args, exeki::PayloadStatus::BootstrapEntered);
+
+    // Install the fault recorder NOW, not at CRT entry: a crash during TLS
+    // provisioning, unwind registration, or the cookie check previously
+    // left fault_code/fault_rva at zero with no %TEMP% log line (the
+    // injector could only report a bare AV exit code). The handler needs
+    // no CRT/TLS of this image: it uses plain globals and kernel32 file
+    // IO, and the victim thread already owns kernel32's loader TLS.
+    g_fault.args = args;
+    g_fault.image_base = base;
+    g_fault.active = true;
+    VehGuard veh_guard;
+    veh_guard.handle = AddVectoredExceptionHandler(1, fault_handler);
 
     // ------------------------------------------------------------------
     // TLS. The PE loader normally allocates a TLS slot, copies the template,
@@ -261,13 +287,10 @@ extern "C" __declspec(dllexport) void __stdcall ExekiBootstrap(void* image_base,
     }
     using EntryPoint = BOOL(WINAPI*)(HINSTANCE, DWORD, LPVOID);
     auto entry = reinterpret_cast<EntryPoint>(args->image_entry);
-    g_fault.args = args;
-    g_fault.image_base = base;
-    g_fault.active = true;
-    PVOID fault_handle = AddVectoredExceptionHandler(1, fault_handler);
+    // VEH installed at bootstrap entry (veh_guard) covers this call and
+    // remains active through ExekiStart; its destructor removes it on
+    // every return path below.
     const BOOL entry_ok = entry(reinterpret_cast<HINSTANCE>(base), DLL_PROCESS_ATTACH, nullptr);
-    if (fault_handle) RemoveVectoredExceptionHandler(fault_handle);
-    g_fault.active = false;
     if (!entry_ok) {
         set_status(args, exeki::PayloadStatus::CrtFailure);
         return;

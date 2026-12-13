@@ -628,3 +628,34 @@ after the entry call succeeds, so a crash reports `CrtEntryCall`);
 mapper polls fault fields during the bootstrap wait and caches them
 before exit. Next repro attach on PID churn will capture the exact
 fault RVA in `exeki-fault.log` (or the injector message).
+
+### 8.8 Live in-game attach AV at stub stage (PID 1756, version-70bb79661b974de9)
+
+Injector reported `exit code: 4`, `stage=Running(stub entered, bootstrap
+not yet reported)`, `status=4294967294` (`0xFFFFFFFE` = Running),
+`exit_code=3221225477` (`0xC0000005`), all fault fields zero, and no new
+`exeki-fault.log` line: the hijack stub executed but `ExekiBootstrap`
+never wrote its first status (20/7), and the VEH (installed only at
+CRT-entry stage) never ran. Per the stage-20 split (`9520b4b`) the fault
+is on the stub's `call bootstrap` itself. Contributing defects found:
+
+- Section `VirtualProtectEx` results in `inject()` were unchecked: a
+  failed/reverted `.text` RX protect in a live Hyperion client left the
+  bootstrap page non-executable, and the hijack resumed anyway.
+- `select_threads` ranked any thread with RIP inside
+  `RobloxPlayerBeta.exe` first, which includes Hyperion's own `.byfron`
+  watchdog threads (hot in a live session, parked at menu).
+- The bootstrap poll overwrote the last-read status with `Pending` on
+  `ReadProcessMemory` failure during teardown, and polled at 10 ms —
+  fast stage transitions (TLS/CRT in a few ms) could be missed entirely.
+
+Fixes: section protects checked + verified via `VirtualQueryEx`, plus a
+pre-resume pre-flight in the hijack path (bootstrap + stub pages must
+still be executable and bootstrap bytes must still match the mapped
+image, else the victim is restored untouched and injection aborts
+cleanly instead of crashing the client); thread tiers now exclude
+`.byfron` RIP/start threads and deprioritize ntdll-parked threads;
+new stub sentinel `StubCallingBootstrap=21` written immediately before
+the call; poll keeps last-good status, caches `fault_stage`, polls at
+2 ms; fault VEH installs at bootstrap entry (RAII removal) instead of
+at CRT entry, and records the live status as `fault_stage`.
