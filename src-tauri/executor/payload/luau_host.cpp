@@ -731,6 +731,46 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
                           static_cast<unsigned long long>(q[5]),
                           static_cast<unsigned long long>(q[6]));
             emit("status", "", invoke_buf);
+            // Thread/ExtraSpace state the client spawn will read on T:
+            // ci/stack pointers plus child-vs-parent ExtraSpace qwords
+            // (PID 17548 crashed inside client spawn; this distinguishes
+            // incomplete ExtraSpace inheritance from thread-field issues).
+            {
+                char thread_buf[512] = {};
+                uint64_t child_q[4] = {};
+                uint64_t parent_q[4] = {};
+                auto* child_extra = T->userdata;
+                auto* parent_extra = g_root ? g_root->userdata : nullptr;
+                auto read_q = [](RobloxExtraSpace* base, uint64_t* out) {
+                    if (base && readable(reinterpret_cast<uint64_t>(base), 0x20)) {
+                        std::memcpy(out, base, 0x20);
+                    }
+                };
+                read_q(child_extra, child_q);
+                read_q(parent_extra, parent_q);
+                const bool env_eq = g_root && clvalue(fn)->env == g_root->gt;
+                std::snprintf(thread_buf, sizeof(thread_buf),
+                              "initializing: task invoke-thread T=0x%llx ci=0x%llx base=0x%llx top=0x%llx "
+                              "last=0x%llx gt=0x%llx ud=0x%llx env_eq_rootgt=%d "
+                              "extra_child=%llx,%llx,%llx,%llx extra_parent=%llx,%llx,%llx,%llx",
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T->ci)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T->base)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T->top)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T->stack_last)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(T->gt)),
+                              static_cast<unsigned long long>(reinterpret_cast<uint64_t>(child_extra)),
+                              env_eq ? 1 : 0,
+                              static_cast<unsigned long long>(child_q[0]),
+                              static_cast<unsigned long long>(child_q[1]),
+                              static_cast<unsigned long long>(child_q[2]),
+                              static_cast<unsigned long long>(child_q[3]),
+                              static_cast<unsigned long long>(parent_q[0]),
+                              static_cast<unsigned long long>(parent_q[1]),
+                              static_cast<unsigned long long>(parent_q[2]),
+                              static_cast<unsigned long long>(parent_q[3]));
+                emit("status", "", thread_buf);
+            }
             if (!readable_ok || is_c == 0 || !f_in_image) {
                 lua_settop(T, base);
                 error = std::string("Roblox's task.") + field +
@@ -778,9 +818,14 @@ bool configure_extra_space(lua_State* L, lua_State* T, std::string& error) {
         return false;
     }
 
-    block->SharedExtraSpace = parent->SharedExtraSpace;
-    block->Capabilities = parent->Capabilities;
-    block->Identity = parent->Identity;
+    // Copy the ENTIRE parent block, not just Shared/Capabilities/
+    // Identity: the struct also carries Actor/Script weak_ptrs and
+    // InstanceDefiningCapabilities, which client code (task.spawn
+    // included) plausibly dereferences -- a zeroed field is a null
+    // chase waiting to happen (PID 17548 crashed inside client spawn).
+    // Identity/Capabilities are overridden afterwards by
+    // set_thread_capabilities at both call sites.
+    std::memcpy(block, parent, kExtraSpaceSize);
     T->userdata = block;
     return true;
 }
@@ -2026,13 +2071,32 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     // VC++ EH (0xE06D7363) and thread-exit (0x406D1388) exceptions are
     // routine process noise; logging them also disarmed the recorder
     // for a later real fault. Only hardware faults disarm + log.
-    {
-        const unsigned long code = static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode);
-        if (code == 0xE06D7363ul || code == 0x406D1388ul) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
+    const unsigned long code = static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode);
+    if (code == 0xE06D7363ul || code == 0x406D1388ul) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     g_pump_fault_active = false;
+    // For AVs, ExceptionInformation[1] is the faulting address -- the
+    // difference between a null/garbage deref (small/wild address) and
+    // an instruction-fetch fault. RIP alone could not distinguish them
+    // (PID 17548). Also snapshot 16 bytes at RIP when readable.
+    uint64_t fault_addr = 0;
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        info->ExceptionRecord->NumberParameters >= 2) {
+        fault_addr = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
+    }
+    char rip_bytes[40] = {};
+    {
+        const uint64_t rip = info->ContextRecord->Rip;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (rip && VirtualQuery(reinterpret_cast<LPCVOID>(rip), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rip);
+            for (int i = 0; i < 16; ++i) {
+                std::snprintf(rip_bytes + i * 2, 3, "%02x", bytes[i]);
+            }
+        }
+    }
     const char* temp = std::getenv("TEMP");
     char path[280] = {};
     if (temp && *temp) {
@@ -2041,12 +2105,14 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
         std::snprintf(path, sizeof(path), "C:\\Windows\\Temp\\exeki-fault.log");
     }
     if (FILE* file = std::fopen(path, "a")) {
-        std::fprintf(file, "pump-fault stage=%s code=0x%08lX rip=0x%llX rsp=0x%llX tid=%lu\n",
+        std::fprintf(file, "pump-fault stage=%s code=0x%08lX rip=0x%llX rsp=0x%llX tid=%lu fault_addr=0x%llX rip_bytes=%s\n",
                      g_pump_stage ? g_pump_stage : "?",
                      static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
                      static_cast<unsigned long long>(info->ContextRecord->Rip),
                      static_cast<unsigned long long>(info->ContextRecord->Rsp),
-                     static_cast<unsigned long>(GetCurrentThreadId()));
+                     static_cast<unsigned long>(GetCurrentThreadId()),
+                     static_cast<unsigned long long>(fault_addr),
+                     rip_bytes[0] ? rip_bytes : "none");
         std::fclose(file);
     }
     return EXCEPTION_CONTINUE_SEARCH;

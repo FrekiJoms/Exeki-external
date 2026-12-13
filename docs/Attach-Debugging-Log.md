@@ -972,3 +972,39 @@ after the first `ready`. Verification required: CI green on this
 commit, then live attach expecting `task invoke … f_in_image=1
 dbg_len=5(spawn) dbg_print=1` → `ready` → harmless script →
 second run → clean detach/reattach same PID.
+
+### 8.20 H1 confirmed, crash moves inside client spawn (PID 17548)
+
+Live run on the §8.19 build (build stamp `Dec 13 2026 11:56:20`):
+`task invoke … f28=0x7ff779a5cce0 f_in_image=1 dbg_len=5
+dbg_print=1` — **H1 confirmed** (f@+0x28 executable image pointer,
++0x18 is a 5-char printable TString, presumably "spawn"). The
+ported precall entered the real client function and faulted
+*inside* it: `pump-fault stage=spawn AV rip=0x7ff779030c63
+tid=<warmup>` (image RIP, ~0x9C07D before f28), process exited.
+PID 19220's warmup separately went silent during discovery (no
+fault for its tid — thread-termination class, still open).
+
+Reading: closure layout is right; the remaining mismatch is in
+what client spawn reads from our vendored-created thread T.
+Prime suspect: `configure_extra_space` copied only
+Shared/Capabilities/Identity, leaving Actor/Script weak_ptrs and
+InstanceDefiningCapabilities zeroed in the 0xC0 block.
+
+Changes (this commit):
+
+- `configure_extra_space` copies the entire parent block
+  (`memcpy` 0xC0); Identity/Capabilities overrides unchanged
+  (applied by `set_thread_capabilities` at both call sites).
+- Fault VEH logs AV `fault_addr` (ExceptionInformation[1]) and a
+  16-byte RIP snapshot — distinguishes null/garbage deref from
+  fetch faults (RIP alone could not).
+- Pre-call guard emits a second line with T's ci/base/top/
+  stack_last/gt/userdata, closure-env==root-gt check, and
+  child-vs-parent ExtraSpace qwords for the next comparison.
+
+Verification required on next attach: `ready` + script output
+(copy-all sufficient), or a new fault line whose fault_addr +
+invoke-thread dump pin the next field. Status until then:
+**FIXED BUT NOT FULLY VERIFIED** (H1 confirmed; in-spawn crash
+cause now narrowed to T/ExtraSpace state, exact field UNVERIFIED).
