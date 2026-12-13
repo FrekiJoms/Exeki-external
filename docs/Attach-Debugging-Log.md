@@ -854,3 +854,63 @@ second run, and clean detach, with any client exit correlated to
 its PID and a new fault-log entry. Until then: **FIXED BUT NOT
 FULLY VERIFIED** (spawn-field resolution is the probable immediate
 failure; exact sub-mechanism and the client crash remain open).
+
+CI outcome for §8.17: run 49100173710 (3bcb9fa) failed only at the
+harness link (`exeki_pump_stage` LNK2019); stub commit bb1b91c →
+run 49100659972 **success** (executor build + ctest, artifact
+`exeki-windows-nsis` id 16671345604). Harness + payload compiled in
+CI; no local build.
+
+### 8.18 Live run on bb1b91c: shadow works, spawn call crashes client (PIDs 19172/8596/21200/8208)
+
+Fresh-process attaches on the bb1b91c artifact:
+
+- **PID 19172 CONFIRMED service-thread death:** payload log stops at
+  `service_loop entered` (19:16:18); tid 22280 absent from the live
+  process thread list minutes later while Roblox stayed alive;
+  host had already opened the client pipe (frontend showed the
+  "payload mapped" text) so the attach hung indefinitely. No pump
+  code ran. Same external-termination pattern as §8.5.
+- **PID 8596 UNVERIFIED stall:** pipe connected, warmup entered
+  `locating...`, then 60s of silence (next session starts +60.25s)
+  with no attempt/deadline line and no fault entry for the warmup
+  tid (6880). Thread terminated mid-scan vs stuck in an unchecked
+  loop remains open; fault-log `stage=scan` entries in this window
+  carry other tids (8580 `0x406D1388`, 15268 AV rip=0) and are not
+  attributable to 8596's warmup from available evidence.
+- **PIDs 21200/8208 CONFIRMED (shadow) + CONFIRMED (crash):** probe
+  `root_direct=missing root_raw=table client_task=0x… spawn_raw=
+  function spawn_tag=7` (log line truncated at 120 chars, hiding
+  `spawn_addr/ensure/spawn_api`), load ok,
+  `task probe post-load task=table spawn=function`, then client
+  crash during `schedule_closure` pcall. Fault log:
+  `stage=spawn AV rip=0x…060B0 tid=<warmup>` in both, with
+  **rip == client_task − 0x31660 in both PIDs** (deterministic heap
+  layout). Both Roblox processes exited; no `ready`.
+  Root-cause reading: vendored `luau_precall` does
+  `func = clvalue->c.f; func(L)` — a layout-misread C-closure
+  function pointer jumped to directly (heap RIP at a deterministic
+  offset from the task table), i.e. the client C-closure layout at
+  `f@+0x18`/`isC@+3` does not match the vendored `Closure` struct,
+  which was census-verified only for Lua closures (env/Proto).
+  Exact client C-closure field map is **UNVERIFIED** — the raw
+  qwords were truncated away by the 120-char log cap.
+
+Fix (this commit):
+
+- `schedule_closure` pre-call validation: dumps the function
+  closure's raw qwords (`+0x08..+0x28`, `isC@+3`, `f@+0x18`) via a
+  guarded read, and calls only when `isC!=0` and `f` points into
+  committed executable pages inside the client image
+  (`pointer_in_client_image`). Otherwise it fails clean with the
+  full dump in the error — the next attach either reaches `ready`
+  (layout actually matches and the crash was elsewhere) or returns
+  the exact qwords needed to port the C-closure layout, without
+  killing the client either way.
+- Payload log status truncation raised 120 → 512 chars
+  (`main.cpp`) so probe/invoke lines are no longer cut mid-field.
+
+Verification required on next live attach: `task invoke` line
+values; if `f_in_image=0`, port `Closure` C-layout from the dumped
+qwords (candidate fields at +0x18/+0x20/+0x28) before calling.
+Do not re-enable the unguarded call on a failed validation.

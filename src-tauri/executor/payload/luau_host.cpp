@@ -593,6 +593,20 @@ bool raw_task_member(const char* field, TValue& out, uint32_t& tag, uint64_t& ad
     return true;
 }
 
+// A client C-function pointer must land in committed executable pages
+// inside the client image. Heap/data addresses (the signature of a
+// layout-misread function pointer) are rejected before any call.
+bool pointer_in_client_image(uint64_t p) {
+    if (!p || !g_config.target_base) return false;
+    if (p < g_config.target_base || p >= g_config.target_base + 0x20000000ULL) return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(p), &info, sizeof(info))) return false;
+    const DWORD exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                            PAGE_EXECUTE_WRITECOPY;
+    return info.State == MEM_COMMIT && (info.Protect & exec_mask) != 0 &&
+           (info.Protect & PAGE_GUARD) == 0;
+}
+
 // Schedule the closure on top of T's stack (entry invariant: closure is
 // the top element) through task.<field>. Lookup phases, smallest first:
 //  1. normal vendored API lookup (works when keys are vendored-consistent);
@@ -656,6 +670,50 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
             error = std::string("Roblox's task.") + field +
                     " is not available on this thread. (probe=" + probe + ")";
             return false;
+        }
+    }
+
+    // Pre-call validation (PIDs 21200/8208): shadow/raw lookup now
+    // resolves task.<field> as a function, but calling it through the
+    // vendored precall (func = clvalue->c.f; func(L)) crashed the client
+    // at a heap RIP exactly client_task-0x31660 in both processes --
+    // the signature of a layout-misread C-closure function pointer
+    // being jumped to directly. Dump the closure's raw qwords and call
+    // ONLY when the vendored-layout reads (isC@+3, f@+0x18) describe a
+    // C closure whose f points into executable client-image pages;
+    // otherwise fail clean with the dump instead of crashing Roblox.
+    {
+        TValue* fn = T->top - 1;
+        char invoke_buf[512] = {};
+        if (ttisfunction(fn)) {
+            const uint64_t closure_addr = reinterpret_cast<uint64_t>(fn->value.gc);
+            uint8_t raw[0x30] = {};
+            const bool readable_ok = closure_addr && readable(closure_addr, sizeof(raw)) &&
+                                     read_block(closure_addr, raw, sizeof(raw));
+            uint64_t q[6] = {};
+            if (readable_ok) std::memcpy(q, raw, sizeof(q));
+            const uint8_t is_c = readable_ok ? raw[0x03] : 0;
+            const uint64_t f_ptr = readable_ok ? q[3] : 0;  // +0x18
+            const bool f_in_image = readable_ok && is_c != 0 && pointer_in_client_image(f_ptr);
+            std::snprintf(invoke_buf, sizeof(invoke_buf),
+                          "initializing: task invoke field=%s closure=0x%llx readable=%d isC=%u "
+                          "f=0x%llx f_in_image=%d q8=0x%llx q10=0x%llx q18=0x%llx q20=0x%llx q28=0x%llx",
+                          field, static_cast<unsigned long long>(closure_addr),
+                          readable_ok ? 1 : 0, static_cast<unsigned>(is_c),
+                          static_cast<unsigned long long>(f_ptr), f_in_image ? 1 : 0,
+                          static_cast<unsigned long long>(q[1]),
+                          static_cast<unsigned long long>(q[2]),
+                          static_cast<unsigned long long>(q[3]),
+                          static_cast<unsigned long long>(q[4]),
+                          static_cast<unsigned long long>(q[5]));
+            emit("status", "", invoke_buf);
+            if (!readable_ok || is_c == 0 || !f_in_image) {
+                lua_settop(T, base);
+                error = std::string("Roblox's task.") + field +
+                        " resolved but failed pre-call validation (not calling it). (" +
+                        invoke_buf + ")";
+                return false;
+            }
         }
     }
 

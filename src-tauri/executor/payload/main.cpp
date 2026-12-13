@@ -244,7 +244,7 @@ void service_loop(ServiceContext context) {
             if (kind == "status") {
                 remember_status(text);
                 const bool ok = write_event(pipe, kind, run_id, text);
-                payload_log(std::string("emit status ok=") + (ok ? "1" : "0") + ": " + text.substr(0, 120));
+                payload_log(std::string("emit status ok=") + (ok ? "1" : "0") + ": " + text.substr(0, 512));
                 return;
             }
             write_event(pipe, kind, run_id, text);
