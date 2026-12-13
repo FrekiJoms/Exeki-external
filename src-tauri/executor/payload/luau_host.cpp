@@ -770,6 +770,51 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
                               static_cast<unsigned long long>(parent_q[2]),
                               static_cast<unsigned long long>(parent_q[3]));
                 emit("status", "", thread_buf);
+                // CallInfo + stack slots + ExtraSpace caps/identity:
+                // PID 17548-menu crashed inside client spawn reading a
+                // closure isC byte through a garbage pointer
+                // (movzx [rax+3], fault_addr wild) -- the signature of
+                // client code reading ci->func at a permuted offset.
+                // Dump the raw ci/stack qwords so the permutation can
+                // be identified by matching known values (func slot
+                // addr = top-16, base = top-8, etc).
+                char ci_buf[512] = {};
+                uint64_t ci_q[6] = {};
+                uint64_t slot_q[6] = {};
+                if (T->ci && readable(reinterpret_cast<uint64_t>(T->ci), sizeof(ci_q))) {
+                    std::memcpy(ci_q, T->ci, sizeof(ci_q));
+                }
+                if (T->base && readable(reinterpret_cast<uint64_t>(T->base), sizeof(slot_q))) {
+                    std::memcpy(slot_q, T->base, sizeof(slot_q));
+                }
+                uint64_t child_caps = 0, child_ident = 0, parent_caps = 0, parent_ident = 0;
+                if (child_extra && readable(reinterpret_cast<uint64_t>(child_extra) + 0x38, 0x10)) {
+                    std::memcpy(&child_caps, reinterpret_cast<uint8_t*>(child_extra) + 0x38, 8);
+                    std::memcpy(&child_ident, reinterpret_cast<uint8_t*>(child_extra) + 0x40, 8);
+                }
+                if (parent_extra && readable(reinterpret_cast<uint64_t>(parent_extra) + 0x38, 0x10)) {
+                    std::memcpy(&parent_caps, reinterpret_cast<uint8_t*>(parent_extra) + 0x38, 8);
+                    std::memcpy(&parent_ident, reinterpret_cast<uint8_t*>(parent_extra) + 0x40, 8);
+                }
+                std::snprintf(ci_buf, sizeof(ci_buf),
+                              "initializing: task invoke-ci ci=%llx,%llx,%llx,%llx,%llx,%llx slots=%llx,%llx,%llx,%llx,%llx,%llx caps_child=%llx caps_parent=%llx ident_child=%llx ident_parent=%llx",
+                              static_cast<unsigned long long>(ci_q[0]),
+                              static_cast<unsigned long long>(ci_q[1]),
+                              static_cast<unsigned long long>(ci_q[2]),
+                              static_cast<unsigned long long>(ci_q[3]),
+                              static_cast<unsigned long long>(ci_q[4]),
+                              static_cast<unsigned long long>(ci_q[5]),
+                              static_cast<unsigned long long>(slot_q[0]),
+                              static_cast<unsigned long long>(slot_q[1]),
+                              static_cast<unsigned long long>(slot_q[2]),
+                              static_cast<unsigned long long>(slot_q[3]),
+                              static_cast<unsigned long long>(slot_q[4]),
+                              static_cast<unsigned long long>(slot_q[5]),
+                              static_cast<unsigned long long>(child_caps),
+                              static_cast<unsigned long long>(parent_caps),
+                              static_cast<unsigned long long>(child_ident),
+                              static_cast<unsigned long long>(parent_ident));
+                emit("status", "", ci_buf);
             }
             if (!readable_ok || is_c == 0 || !f_in_image) {
                 lua_settop(T, base);

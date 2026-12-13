@@ -1008,3 +1008,31 @@ Verification required on next attach: `ready` + script output
 invoke-thread dump pin the next field. Status until then:
 **FIXED BUT NOT FULLY VERIFIED** (H1 confirmed; in-spawn crash
 cause now narrowed to T/ExtraSpace state, exact field UNVERIFIED).
+
+### 8.21 Menu run: ExtraSpace copy verified, crash persists — CallInfo suspect
+
+Run without joining a game (home screen, build stamp
+`Dec 13 2026 12:12:35`): injection/discovery/pump-build all work
+in-menu (main thread resolved ~3.5s). `task invoke-thread`:
+**extra_child == extra_parent** for q0..q3 and
+`env_eq_rootgt=1` — the §8.20 copy-all fix is in place and
+verified, but spawn still crashes inside client code:
+`stage=spawn AV rip=0x7FF69D90D887 fault_addr=0x3F2875FAD5
+rip_bytes=0fb64003…` = `movzx eax, byte [rax+3]` reading a
+closure `isC` byte through garbage `rax=0x…AD2`.
+
+**ExtraSpace-inheritance hypothesis FALSIFIED** as the crash
+cause (identical blocks, same crash). Next suspect: **CallInfo
+field permutation** — vendored precall writes ci fields in
+vendored order (p/func/top/base/savedpc/nresults+flags); client
+GC/precall reading `ci->func` at a client-permuted offset gets a
+garbage TValue/closure pointer, matching the fault signature.
+
+Changes (this commit): pre-call guard emits a third line
+(`task invoke-ci`) with raw ci qwords, stack-slot qwords, and
+ExtraSpace caps/identity child-vs-parent — emitted *before* the
+call so the data survives the crash. Expected ci pattern if
+vendored order were right: qword1 (func) = top−16 (spawn slot),
+qword3 (base) = top−8, etc. Matching actual qwords against these
+known values identifies the client permutation directly; porting
+CallInfo then follows the same pattern as the Closure port.
