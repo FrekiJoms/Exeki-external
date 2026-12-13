@@ -171,6 +171,13 @@ void test_shadow_from_raw_scan(lua_State* L) {
 
 }  // namespace
 
+// lvmload.cpp calls this payload hook at loader section boundaries. The
+// harness never loads chunks; provide a no-op so exeki-luau-vm links
+// standalone (CI run 49100173710: LNK2019 in exeki-sandbox-test only).
+extern "C" void exeki_pump_stage(const char* stage) {
+    (void)stage;
+}
+
 int main() {
     local_nil_value.tt = LUA_TNIL;
     local_dummy_node.val.tt = LUA_TNIL;
