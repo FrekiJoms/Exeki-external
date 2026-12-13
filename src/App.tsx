@@ -658,8 +658,11 @@ export default function App() {
                   ...item,
                   path: targetPath,
                   name: savedName,
-                  saved: item.content,
-                  dirty: false,
+                  // Only the bytes actually written are "saved". If the user
+                  // typed during the async write, item.content is newer than
+                  // disk and the tab must stay dirty (AUD-H01).
+                  saved: tab.content,
+                  dirty: item.content !== tab.content,
                 }
               : item,
           ),

@@ -85,31 +85,25 @@ bool read_profile(const std::wstring& path, Profile& profile, std::string& error
     number("whjs_vtable", profile.whjs_vtable);
     number("task_scheduler", profile.task_scheduler);
     number("luau_execute", profile.luau_execute);
-    uint64_t temporary = 0;
-    number("require_bypass", temporary);
-    if (temporary) profile.require_bypass = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("to_resume", temporary);
-    if (temporary) profile.to_resume = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("job_script_context", temporary);
-    if (temporary) profile.job_script_context = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("jobs_begin", temporary);
-    if (temporary) profile.jobs_begin = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("jobs_end", temporary);
-    if (temporary) profile.jobs_end = static_cast<uint32_t>(temporary);
+    // u32 fields: assign whenever the key is present, including 0. A profile
+    // value of 0 means "disabled/unverified" (e.g. 0.750 require_bypass) and
+    // must override the hardcoded defaults below — the previous
+    // `if (temporary)` guard kept stale 0.749 offsets such as
+    // require_bypass=0xA30, which the payload then wrote into the client
+    // ScriptContext (AUD-H02).
+    auto number32 = [&](const char* key, uint32_t& target) {
+        const auto it = values.find(key);
+        if (it != values.end() && it->second.is_number) target = static_cast<uint32_t>(it->second.number);
+    };
+    number32("require_bypass", profile.require_bypass);
+    number32("to_resume", profile.to_resume);
+    number32("job_script_context", profile.job_script_context);
+    number32("jobs_begin", profile.jobs_begin);
+    number32("jobs_end", profile.jobs_end);
     number("fake_datamodel", profile.fake_datamodel);
-    temporary = 0;
-    number("real_datamodel", temporary);
-    if (temporary) profile.real_datamodel = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("dm_children_container", temporary);
-    if (temporary) profile.dm_children_container = static_cast<uint32_t>(temporary);
-    temporary = 0;
-    number("sc_lua_state", temporary);
-    if (temporary) profile.sc_lua_state = static_cast<uint32_t>(temporary);
+    number32("real_datamodel", profile.real_datamodel);
+    number32("dm_children_container", profile.dm_children_container);
+    number32("sc_lua_state", profile.sc_lua_state);
     return true;
 }
 

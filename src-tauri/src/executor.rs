@@ -98,10 +98,6 @@ fn active_remote(state: &AppState) -> Result<Option<Arc<RemoteSession>>, String>
     Ok(guard.clone())
 }
 
-pub fn has_active_session(state: &AppState) -> bool {
-    active_remote(state).ok().flatten().is_some()
-}
-
 fn client_version_from_path(path: &str) -> String {
     let normalized = path.replace('/', "\\");
     for segment in normalized.split('\\') {
@@ -305,6 +301,8 @@ fn parse_json_string_field(line: &str, key: &str) -> Option<String> {
                 match next {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),

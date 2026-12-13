@@ -2048,11 +2048,6 @@ body.is-resizing-vertical * {
   background: var(--text-dim);
 }
 
-.status-dot.pulse {
-  background: var(--accent);
-  animation: pulse 1.15s ease-in-out infinite;
-}
-
 /* ------------------------------------------------------------------- status */
 
 .status-bar {
@@ -3037,10 +3032,6 @@ dialog.modal.is-closing .modal-surface {
   color: var(--error);
 }
 
-.banner-hint {
-  color: var(--text-dim) !important;
-}
-
 .attach-connected {
   display: flex;
   align-items: flex-start;
@@ -3078,12 +3069,6 @@ dialog.modal.is-closing .modal-surface {
 .attach-connected-copy span {
   color: var(--text-muted);
   font-size: 10.5px;
-}
-
-.attach-detail {
-  color: var(--text-dim) !important;
-  font-family: var(--font-mono);
-  font-size: 9.5px !important;
 }
 
 .dialog-section-heading {
@@ -3942,7 +3927,6 @@ html[data-motion="reduce"] *::after {
   transition-duration: 0.01ms !important;
 }
 
-html[data-motion="reduce"] .status-dot.pulse,
 html[data-motion="reduce"] .runtime-dot,
 html[data-motion="reduce"] .t-toggle-thumb,
 html[data-motion="reduce"] .t-dropdown,

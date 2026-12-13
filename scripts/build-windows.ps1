@@ -8,13 +8,26 @@ foreach ($tool in $required) {
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$workerSource = Join-Path $root "src-tauri\worker"
-$workerBuild = Join-Path $workerSource "build"
+$executorSource = Join-Path $root "src-tauri\executor"
+$executorBuild = Join-Path $executorSource "build"
 
-cmake -S $workerSource -B $workerBuild -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
-if ($LASTEXITCODE -ne 0) { throw "Luau worker configuration failed." }
-cmake --build $workerBuild --config Release --parallel
-if ($LASTEXITCODE -ne 0) { throw "Luau worker build failed." }
+# Build the Roblox executor (injector + payload). The Tauri bundle expects
+# exeki-injector.exe, exeki-payload.dll, and the profile JSON files next to
+# CMakeLists.txt in src-tauri/executor (see bundle.resources in
+# tauri.conf.json); CI copies the same four artifacts after building.
+# The standalone Luau worker under src-tauri/worker is not built: the host
+# does not invoke it (every run goes through the executor).
+cmake -S $executorSource -B $executorBuild -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
+if ($LASTEXITCODE -ne 0) { throw "Executor configuration failed." }
+cmake --build $executorBuild --config Release --parallel
+if ($LASTEXITCODE -ne 0) { throw "Executor build failed." }
+ctest --test-dir $executorBuild -C Release --output-on-failure
+if ($LASTEXITCODE -ne 0) { throw "Executor self-test failed." }
+
+Copy-Item (Join-Path $executorBuild "Release\exeki-injector.exe") (Join-Path $executorSource "exeki-injector.exe") -Force
+Copy-Item (Join-Path $executorBuild "Release\exeki-payload.dll") (Join-Path $executorSource "exeki-payload.dll") -Force
+Copy-Item (Join-Path $executorSource "profiles\roblox-0.749.json") (Join-Path $executorSource "roblox-0.749.json") -Force
+Copy-Item (Join-Path $executorSource "profiles\roblox-0.750.json") (Join-Path $executorSource "roblox-0.750.json") -Force
 
 Push-Location $root
 try {

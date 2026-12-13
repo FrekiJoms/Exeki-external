@@ -87,7 +87,11 @@ pub fn list_workspace_files(state: State<'_, AppState>) -> Result<Vec<FileEntry>
     let active = active_workspace(state.inner())?;
     let mut entries = Vec::new();
     collect_workspace_entries(&active, &active, 0, &mut entries)?;
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // No global sort here: the frontend tree builder consumes DFS pre-order
+    // (parent immediately before its children). Sorting by relative path
+    // interleaves siblings between a directory and its children (e.g.
+    // "src", "src.lua", "src/main.luau") and nests files under file nodes
+    // (AUD-H03). Siblings are sorted during collection instead.
     Ok(entries)
 }
 
@@ -114,9 +118,12 @@ pub fn pick_save_path(app: AppHandle, state: State<'_, AppState>) -> Result<Opti
 
 fn collect_workspace_entries(root: &Path, directory: &Path, depth: usize, output: &mut Vec<FileEntry>) -> Result<(), String> {
     if depth > 5 || output.len() >= 2_000 { return Ok(()); }
-    let items = fs::read_dir(directory).map_err(|error| format!("Could not read folder: {error}"))?;
+    let mut items: Vec<_> = fs::read_dir(directory)
+        .map_err(|error| format!("Could not read folder: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    items.sort_by_key(|item| item.file_name());
     for item in items {
-        let item = item.map_err(|error| error.to_string())?;
         let file_type = item.file_type().map_err(|error| error.to_string())?;
         if file_type.is_symlink() { continue; }
         let path = item.path();

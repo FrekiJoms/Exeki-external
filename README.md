@@ -1,15 +1,12 @@
 ﻿# Exeki External
 
-Exeki is a Windows desktop Luau workspace. It can run scripts in a local sandboxed Luau worker, or attach to a running `RobloxPlayerBeta.exe` client and execute scripts through an injected executor.
+Exeki is a Windows desktop Luau workspace. Scripts run by attaching to a running `RobloxPlayerBeta.exe` client and executing through an injected executor.
 
 ## Modes
 
-### Local sandbox
+### Local sandbox (not wired in the current build)
 
-- Each run starts a fresh Luau VM in a separate worker process.
-- Scripts get `print`, `warn`, `loadstring`/`load` (compile-from-string only), and a bounded standard library (`table`, `string`, `math`, `utf8`, `bit32`).
-- No host filesystem, process, network, or game-client APIs are exposed. `HttpGet`/`httpget` are present as explicit stubs that return an error in this mode.
-- Source is limited to 1 MiB, output to 1 MiB / 2,000 events, execution to 5 seconds, and the worker runs under a 256 MB Windows Job Object.
+- A standalone sandboxed Luau worker exists in `src-tauri/worker/`, but the desktop host does not invoke it: every run in the current build goes through the Roblox attach path below. The limits previously enforced by that worker (fresh VM per run, bounded standard library, no host filesystem/process/network APIs) apply only if it is rewired.
 
 ### Roblox attach
 
@@ -26,7 +23,7 @@ Exeki is a Windows desktop Luau workspace. It can run scripts in a local sandbox
 
 - This mode is for use on clients you control. Using script executors/modification tools may violate Roblox Terms of Use and can result in account or client enforcement.
 - The anti-detection measures are best-effort engineering controls (manual map, header erase, no RWX, thread hijack bootstrap, static CRT, pipe-only IPC). They do not guarantee invisibility or safety against Hyperion or future client updates.
-- The bundled runtime profile targets `RobloxPlayerBeta.exe` `version-a6be0dc9d0dd480e` (`0.749.0.7491426`). After Roblox updates, refresh `src-tauri/executor/profiles/roblox-0.749.json`.
+- Bundled runtime profiles target `RobloxPlayerBeta.exe` `version-70bb79661b974de9` (`0.750.0.7502041`) and `version-a6be0dc9d0dd480e` (`0.749.0.7491426`); attach selects the profile whose pinned client version matches the selected process and fails on mismatch. After Roblox updates, refresh the profile JSON files under `src-tauri/executor/profiles/`.
 
 ## Requirements
 
@@ -39,15 +36,20 @@ Exeki is a Windows desktop Luau workspace. It can run scripts in a local sandbox
 Local (requires toolchain):
 
 ```powershell
-cmake -S src-tauri/worker -B src-tauri/worker/build -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
-cmake --build src-tauri/worker/build --config Release --parallel
 cmake -S src-tauri/executor -B src-tauri/executor/build -A x64 -DCMAKE_CONFIGURATION_TYPES=Release
 cmake --build src-tauri/executor/build --config Release --parallel
 ctest --test-dir src-tauri/executor/build -C Release --output-on-failure
+Copy-Item src-tauri/executor/build/Release/exeki-injector.exe src-tauri/executor/exeki-injector.exe -Force
+Copy-Item src-tauri/executor/build/Release/exeki-payload.dll src-tauri/executor/exeki-payload.dll -Force
+Copy-Item src-tauri/executor/profiles/roblox-0.749.json src-tauri/executor/roblox-0.749.json -Force
+Copy-Item src-tauri/executor/profiles/roblox-0.750.json src-tauri/executor/roblox-0.750.json -Force
 npm ci
 npm run build
 npm run tauri -- build
 ```
+
+Equivalently, run `scripts/build-windows.ps1`, which performs the executor
+build, self-test, artifact copies, and packaging above.
 
 CI: push to `main` or run the Windows workflow manually. The NSIS installer is uploaded as the `exeki-windows-nsis` artifact.
 
@@ -55,8 +57,7 @@ CI: push to `main` or run the Windows workflow manually. The NSIS installer is u
 
 - Source: 1 MiB max.
 - Output: 1 MiB / 2,000 events max.
-- Local sandbox: 5 second wall-clock limit, 256 MB worker memory limit.
-- Roblox attach: remote execution has no local 5-second worker kill; cancellation is cooperative (the payload sets a cancel flag observed by run wrappers).
+- Roblox attach: remote execution has no local 5-second worker kill; cancellation is cooperative (the payload sets a cancel flag observed by run wrappers). There is no local-sandbox execution in the current build (see Modes).
 
 ## License
 

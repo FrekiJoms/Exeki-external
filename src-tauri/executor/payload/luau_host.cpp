@@ -1804,13 +1804,19 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     }
 
     g_config.target_base = args.target_base;
-    g_config.nil_object = args.target_base + args.offset_nilobject;
-    g_config.dummy_node = args.target_base + args.offset_dummynode;
-    g_config.opcode_table = args.target_base + args.offset_opcode_table;
-    g_config.get_lua_state = args.target_base + args.offset_get_lua_state;
-    g_config.whjs_vtable = args.target_base + args.offset_whjs_vtable;
-    g_config.task_scheduler = args.target_base + args.offset_task_scheduler;
-    g_config.luau_execute = args.target_base + args.offset_luau_execute;
+    // A zero profile offset means "absent/unverified", not RVA 0: keep the
+    // field zero so validators fail closed instead of pointing at the image
+    // base (whose header bytes could pass the opcode distinct-count check).
+    const auto from_rva = [&args](uint64_t offset) {
+        return offset ? args.target_base + offset : uint64_t{0};
+    };
+    g_config.nil_object = from_rva(args.offset_nilobject);
+    g_config.dummy_node = from_rva(args.offset_dummynode);
+    g_config.opcode_table = from_rva(args.offset_opcode_table);
+    g_config.get_lua_state = from_rva(args.offset_get_lua_state);
+    g_config.whjs_vtable = from_rva(args.offset_whjs_vtable);
+    g_config.task_scheduler = from_rva(args.offset_task_scheduler);
+    g_config.luau_execute = from_rva(args.offset_luau_execute);
     g_config.jobs_begin = args.offset_jobs_begin;
     g_config.jobs_end = args.offset_jobs_end;
     g_config.require_bypass = args.offset_require_bypass;
