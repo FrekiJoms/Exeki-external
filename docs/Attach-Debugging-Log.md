@@ -733,7 +733,45 @@ Implemented the §8.9 fixes in `payload/luau_host.cpp`:
   schedule failure, deadline, shutdown) — success keeps
   `stage=runtime` armed. Spawn-stage misattribution from §8.9 is gone.
 
-Not built locally (no MSVC/CMake on this machine); CI is the first real
-build. Next live attach: expect `task probe … ensure=copied|direct`
-followed by `pump step load ok` → `ready` if the interning theory
-holds; `ensure=raw-missing` redirects to registry-gt identity instead.
+### Update — active task probe falsifies the copy-fix theory (2026-12-13)
+
+The active `%TEMP%\exeki-payload.log` now contains three fresh sessions
+(PIDs 19024, 8024, 11656). Each reaches `main thread resolved via registry`,
+all pump/load milestones, then reports
+`Roblox's task.spawn is not available on this thread.` Each also emits
+`task probe root_direct=missing ensure=copied`. This establishes that
+`lua_getglobal(L, "task")` misses even on the purported root/main thread,
+while the raw scan of `root->gt` finds a table and the previous helper's
+write/readback reports success. It does **not** prove a client interning
+mismatch: the target thread's effective global table and the raw node/key
+ABI were not independently verified by that probe.
+
+Source trace: `schedule_pump` creates T, calls `luaL_sandboxthread(T)`,
+then compiles and loads a chunk whose global access is `task.spawn`.
+`lua_getglobal` is `lua_getfield(L, LUA_GLOBALSINDEX, ...)`;
+`pseudo2addr` maps `LUA_GLOBALSINDEX` to `L->gt`. The vendored VM's
+`luaH_getstr` uses the vendored `TString::hash` and pointer identity.
+`ensure_task_global` only tests `lua_getglobal(T, "task")` after attempting
+to copy through that same lookup API. Therefore a `copied` report is not
+proof that either L or T resolves the game task table. The current evidence
+does not establish whether the root-state selection, sandbox gt, or
+client-specific table/hash layout is responsible.
+
+Correction made: removed the unsupported conclusion that `copied` proves
+the interning theory and removed the helper's reliance on a blind write into
+client global/hash storage. The probe now emits the root API lookup, a
+read-only root-gt key-content/value-type scan, and pump-thread API lookup
+separately. It fails closed with the actual lookup error. This is diagnostic
+containment, not a repair of task scheduling.
+
+The crash James reports is not established by these three log sessions:
+each warmup returns after the scheduling error, and no matching new fault
+line appears in the inspected fault-log tail. The exact crash PID and
+corresponding fault record remain unknown. Do not treat the older
+`pump-fault` records as matching evidence.
+
+Verification: source trace and current logs inspected; no local MSVC,
+CMake, or Cargo toolchain is available, so this change has not been built
+or live-tested. Next evidence required: a fresh attach's
+`task probe root_direct=… root_raw=… thread_direct=… ensure=…` line, plus
+the exact PID and a new fault-log entry if Roblox exits.

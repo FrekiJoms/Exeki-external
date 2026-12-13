@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -350,40 +351,60 @@ std::string compile_chunk(const std::string& source) {
     return Luau::compile(source, options, {}, &encoder);
 }
 
-// Raw gt hash-node scan by key CONTENT. lua_getglobal interns the name in
-// the vendored stringtable; a client-created key ("task" in the main gt)
-// is a different TString object, so pointer-identity table lookup can
-// miss a global that is plainly present (the deterministic pump failure
-// through PID 17616: load ok, then task lookup miss). Scanning nodes and
-// comparing TString bytes sidesteps interning entirely.
-bool raw_find_gt_string(LuaTable* table, const char* want, TValue& out) {
+// Read-only gt hash-node scan by key CONTENT. This avoids assuming client
+// and vendored TString pointers match while never mutating client hash data.
+bool raw_find_gt_string(LuaTable* table, const char* want, TValue& out, bool* is_table) {
+    if (is_table) *is_table = false;
     if (!table || !want) return false;
     if (table->lsizenode == 0 || table->lsizenode > 24) return false;
     LuaNode* nodes = table->node;
     if (!nodes || nodes == reinterpret_cast<LuaNode*>(Offsets::Luau::LuaH_DummyNode)) return false;
     const size_t count = static_cast<size_t>(sizenode(table));
-    if (!readable(reinterpret_cast<uint64_t>(nodes), count * sizeof(LuaNode))) return false;
+    if (count > std::numeric_limits<size_t>::max() / sizeof(LuaNode)) return false;
+    const size_t bytes = count * sizeof(LuaNode);
+    if (!readable(reinterpret_cast<uint64_t>(nodes), bytes)) return false;
     const size_t want_len = std::strlen(want);
     for (size_t index = 0; index < count; ++index) {
-        LuaNode* node = &nodes[index];
-        if (node->key.tt != LUA_TSTRING) continue;
-        TString* ts = &node->key.value.gc->ts;
-        if (!ts || ts->len != want_len || ts->len > 4096) continue;
-        if (!readable(reinterpret_cast<uint64_t>(ts->data), want_len)) continue;
-        if (std::memcmp(ts->data, want, want_len) == 0) {
-            out = node->val;
-            return true;
+        // Read the observed client node slots and validate every pointer
+        // before examining string bytes.
+        uint64_t key_word = 0;
+        uint8_t key_tag = 0;
+        uint64_t value_words[2] = {};
+        const uint64_t base = reinterpret_cast<uint64_t>(nodes);
+        if (index > (std::numeric_limits<uint64_t>::max() - base) / sizeof(LuaNode)) continue;
+        const uint64_t node = base + index * sizeof(LuaNode);
+        if (node > std::numeric_limits<uint64_t>::max() - 28 ||
+            !read_value(node + 16, key_word) ||
+            !read_value(node + 28, key_tag) ||
+            !read_block(node, value_words, sizeof(value_words))) {
+            continue;
         }
+
+        // Client key TValue layout: pointer at node+16, tag at node+28.
+        if (key_tag != LUA_TSTRING) continue;
+        const uint64_t string = key_word;
+        if (!string || string > std::numeric_limits<uint64_t>::max() - 0x18 - want_len ||
+            !readable(string, 0x18 + want_len)) continue;
+        uint32_t string_len = 0;
+        if (!read_value(string + 0x14, string_len) || string_len != want_len) continue;
+        char text[16] = {};
+        if (want_len >= sizeof(text) ||
+            !read_block(string + 0x18, text, want_len) ||
+            std::memcmp(text, want, want_len) != 0) {
+            continue;
+        }
+
+        uint8_t value_tag = 0;
+        if (!read_value(node + 12, value_tag)) continue;
+        std::memcpy(&out, value_words, sizeof(out));
+        if (is_table) *is_table = value_tag == LUA_TTABLE;
+        return true;
     }
     return false;
 }
 
-// Ensures T has a usable "task" global. Fast path: normal lookup (works
-// when the sandboxed proxy __index chain reaches a root gt whose "task"
-// key the vendored interner can hit). Fallback: raw-find the table in the
-// root gt and copy it into T's gt under the vendored-interned key — this
-// fixes both schedule_closure and the pump chunk's own task.* GETGLOBALs,
-// whose constants are interned by luau_load through the same strt.
+// Diagnoses task lookup on T and the raw root table; never changes client
+// global table storage based on unverified assumptions.
 bool ensure_task_global(lua_State* root, lua_State* thread, std::string* probe) {
     lua_getglobal(thread, "task");
     const bool direct = lua_istable(thread, -1);
@@ -392,39 +413,41 @@ bool ensure_task_global(lua_State* root, lua_State* thread, std::string* probe) 
         if (probe) *probe = "direct";
         return true;
     }
+    if (!thread->gt) {
+        if (probe) *probe = "no-thread-gt";
+        return false;
+    }
     if (!root || !root->gt) {
         if (probe) *probe = "no-root-gt";
         return false;
     }
     TValue value;
     std::memset(&value, 0, sizeof(value));
-    if (!raw_find_gt_string(root->gt, "task", value)) {
+    bool root_value_is_table = false;
+    if (!raw_find_gt_string(root->gt, "task", value, &root_value_is_table)) {
         if (probe) *probe = "raw-missing";
         return false;
     }
-    if (value.tt != LUA_TTABLE) {
+    if (!root_value_is_table) {
         if (probe) *probe = "raw-not-table";
         return false;
     }
-    if (thread->top >= thread->stack_last) {
-        if (probe) *probe = "stack-full";
-        return false;
+    // The raw root lookup confirms a task table exists, but it does not
+    // establish why this thread's normal lookup misses. Do not mutate client
+    // globals based on an unproven sandbox or hash-layout assumption.
+    if (probe) {
+        *probe = thread->gt == root->gt ? "root-gt-lookup-miss"
+                                        : (thread->gt->readonly ? "distinct-gt-readonly" : "distinct-gt");
     }
-    *thread->top++ = value;
-    lua_setglobal(thread, "task");
-    lua_getglobal(thread, "task");
-    const bool copied = lua_istable(thread, -1);
-    lua_pop(thread, 1);
-    if (probe) *probe = copied ? "copied" : "copy-failed";
-    return copied;
+    return false;
 }
 
 bool schedule_closure(lua_State* T, const char* field, std::string& error) {
     lua_getglobal(T, "task");
     if (!lua_istable(T, -1)) {
         lua_pop(T, 1);
-        // Sandboxed proxy gt missed "task" (interning mismatch or broken
-        // __index chain): copy it in from the root gt and retry once.
+        // Normal task lookup missed. Diagnose the root value without changing
+        // either global environment.
         std::string probe;
         if (!ensure_task_global(g_root, T, &probe)) {
             error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
@@ -1768,19 +1791,30 @@ bool schedule_pump(lua_State* L, std::string& error) {
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
 
-    // Discriminator for the task-library miss (see ensure_task_global):
-    // root_direct=table + ensure=copied proves interning/proxy mismatch;
-    // root_direct=missing + ensure=raw-missing proves the registry
-    // mainthread gt is not the game VM gt. Logged every pump schedule.
+    // Discriminator for task lookup: records whether the main thread and
+    // pump thread resolve task directly and whether the root gt contains
+    // a content-equal key.
     {
         lua_getglobal(L, "task");
         const bool root_task_direct = lua_istable(L, -1);
         lua_pop(L, 1);
+        TValue root_raw_value;
+        std::memset(&root_raw_value, 0, sizeof(root_raw_value));
+        bool root_raw_task_table = false;
+        const bool root_raw_task_found = L->gt &&
+            raw_find_gt_string(L->gt, "task", root_raw_value, &root_raw_task_table);
         std::string task_probe;
         ensure_task_global(L, T, &task_probe);
+        lua_getglobal(T, "task");
+        const bool thread_task_direct = lua_istable(T, -1);
+        lua_pop(T, 1);
         emit("status", "",
              std::string("initializing: task probe root_direct=") +
-                 (root_task_direct ? "table" : "missing") + " ensure=" + task_probe);
+                 (root_task_direct ? "table" : "missing") +
+                 " root_raw=" +
+                 (!root_raw_task_found ? "missing" : (root_raw_task_table ? "table" : "non-table")) +
+                 " thread_direct=" + (thread_task_direct ? "table" : "missing") +
+                 " ensure=" + task_probe);
     }
 
     g_pump_stage = "compile";
