@@ -1036,3 +1036,34 @@ vendored order were right: qword1 (func) = top−16 (spawn slot),
 qword3 (base) = top−8, etc. Matching actual qwords against these
 known values identifies the client permutation directly; porting
 CallInfo then follows the same pattern as the Closure port.
+
+### 8.22 Menu run #2: idle-CI dump matches vendored init; garbage fields identified
+
+Same in-spawn crash on the §8.20 build (build stamp
+`Dec 13 2026 12:30:33`), now with full invoke dumps. Decoding
+against `invoke-thread` (T stack base `0x…7d70`, top `0x…7da0`):
+
+- Slots are valid vendored TValues: tt words `0x700000000`
+  (function), `0x665697265` (table, tt=6), `0x700000000`.
+- Idle CI (pre-precall, frame 0) matches vendored `stack_init`
+  exactly: func=`base−0x10` (stack[0]), top=`base+0x140`
+  (base+LUA_MINSTACK slots), base=`base`. The remaining qwords
+  (`p`@+0x00 and savedpc@+0x20) hold identical uninitialized
+  leftovers (`0x7bff87560`) — vendored init never writes them
+  for frame 0, and precall never writes `p` for C frames.
+- Fault (×2 threads, same rip): `movzx eax, byte [rax+3]`,
+  `rax` garbage ending `…AD2` in all three recorded crashes —
+  consistent with client GC/precall reading a closure `isC`
+  through a pointer taken from a permuted CallInfo offset
+  (e.g. vendored `p` slot read as `func`).
+- `caps_parent=0 ident_parent=0` at vendored ExtraSpace offsets
+  +0x38/+0x40 — either the main thread legitimately has null
+  caps/identity 0 there, or those struct offsets are also
+  permuted on 0.750 (child fields are our overrides regardless).
+
+Changes (this commit): guard emits a further line
+(`task invoke-ci2`) with the client-created root thread's active
+CI qwords (client-set values identify its CallInfo permutation
+directly, as the closure dump did) plus T's frame-1 qwords.
+Next run: match rootci values against rootbase/roottop/rootstack
+to map client offsets, then port CallInfo in `lstate.h`.

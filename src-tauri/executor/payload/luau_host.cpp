@@ -815,6 +815,40 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
                               static_cast<unsigned long long>(child_ident),
                               static_cast<unsigned long long>(parent_ident));
                 emit("status", "", ci_buf);
+                // Client-created reference frame: g_root's active ci
+                // qwords (client-set values) identify the client
+                // CallInfo permutation directly, the same way the
+                // spawn closure dump identified the Closure layout.
+                // Also dump T's second frame slot (the frame vendored
+                // precall is about to write) whose p/savedpc-area
+                // qwords are uninitialized allocation leftovers.
+                char ci2_buf[512] = {};
+                uint64_t root_ci[6] = {};
+                uint64_t frame1[6] = {};
+                if (g_root && g_root->ci && readable(reinterpret_cast<uint64_t>(g_root->ci), sizeof(root_ci))) {
+                    std::memcpy(root_ci, g_root->ci, sizeof(root_ci));
+                }
+                if (T->base_ci && readable(reinterpret_cast<uint64_t>(T->base_ci) + 0x30, sizeof(frame1))) {
+                    std::memcpy(frame1, reinterpret_cast<uint8_t*>(T->base_ci) + 0x30, sizeof(frame1));
+                }
+                std::snprintf(ci2_buf, sizeof(ci2_buf),
+                              "initializing: task invoke-ci2 rootci=%llx,%llx,%llx,%llx,%llx,%llx rootbase=%llx roottop=%llx rootstack=%llx frame1=%llx,%llx,%llx,%llx,%llx,%llx",
+                              static_cast<unsigned long long>(root_ci[0]),
+                              static_cast<unsigned long long>(root_ci[1]),
+                              static_cast<unsigned long long>(root_ci[2]),
+                              static_cast<unsigned long long>(root_ci[3]),
+                              static_cast<unsigned long long>(root_ci[4]),
+                              static_cast<unsigned long long>(root_ci[5]),
+                              static_cast<unsigned long long>(g_root ? reinterpret_cast<uint64_t>(g_root->base) : 0),
+                              static_cast<unsigned long long>(g_root ? reinterpret_cast<uint64_t>(g_root->top) : 0),
+                              static_cast<unsigned long long>(g_root ? reinterpret_cast<uint64_t>(g_root->stack) : 0),
+                              static_cast<unsigned long long>(frame1[0]),
+                              static_cast<unsigned long long>(frame1[1]),
+                              static_cast<unsigned long long>(frame1[2]),
+                              static_cast<unsigned long long>(frame1[3]),
+                              static_cast<unsigned long long>(frame1[4]),
+                              static_cast<unsigned long long>(frame1[5]));
+                emit("status", "", ci2_buf);
             }
             if (!readable_ok || is_c == 0 || !f_in_image) {
                 lua_settop(T, base);
