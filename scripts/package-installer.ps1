@@ -61,6 +61,27 @@ try {
     $archive.Dispose()
   }
 
+  # Verify the payload ZIP *before* prepending the stub:
+  # [System.IO.Compression.ZipFile]::OpenRead does not reliably read
+  # back a stub+zip SFX (entries come back bogus/empty), which is what
+  # failed CI here. The appended-archive layout is verified separately
+  # below via the end-of-central-directory record.
+  $verifyZip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+  try {
+    $entryNames = @($verifyZip.Entries | ForEach-Object { $_.FullName })
+    foreach ($item in $payloadFiles) {
+      if ($entryNames -notcontains $item.Entry) {
+        throw "Payload verification failed: missing entry '$($item.Entry)' in $zipPath"
+      }
+      $entryObj = $verifyZip.GetEntry($item.Entry)
+      if ($null -eq $entryObj -or $entryObj.Length -le 0) {
+        throw "Payload verification failed: empty entry '$($item.Entry)' in $zipPath"
+      }
+    }
+  } finally {
+    $verifyZip.Dispose()
+  }
+
   $outStream = [System.IO.File]::Open($outputExe, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
   try {
     $stubStream = [System.IO.File]::OpenRead($installerStubExe)
@@ -80,21 +101,38 @@ try {
     $outStream.Dispose()
   }
 
-  # Verify the combined SFX executable opens cleanly as a ZIP archive
-  $verifyZip = [System.IO.Compression.ZipFile]::OpenRead($outputExe)
+  # Verify the combined SFX layout the stub expects: stub bytes, then
+  # the ZIP whose end-of-central-directory record (no archive comment,
+  # so exactly the last 22 bytes) points at the central directory at
+  # stubLength + cdOffset, which must start with PK\x01\x02.
+  $stubLength = (Get-Item $installerStubExe).Length
+  $zipLength = (Get-Item $zipPath).Length
+  $outputLength = (Get-Item $outputExe).Length
+  if ($outputLength -ne ($stubLength + $zipLength)) {
+    throw "SFX verification failed: output length $outputLength != stub $stubLength + zip $zipLength"
+  }
+
+  $tailStream = [System.IO.File]::OpenRead($outputExe)
   try {
-    $entryNames = @($verifyZip.Entries | ForEach-Object { $_.FullName })
-    foreach ($item in $payloadFiles) {
-      if ($entryNames -notcontains $item.Entry) {
-        throw "SFX verification failed: missing entry '$($item.Entry)' in $outputExe"
-      }
-      $entryObj = $verifyZip.GetEntry($item.Entry)
-      if ($null -eq $entryObj -or $entryObj.Length -le 0) {
-        throw "SFX verification failed: empty entry '$($item.Entry)' in $outputExe"
-      }
+    $tailStream.Seek(-22, [System.IO.SeekOrigin]::End) | Out-Null
+    $eocd = New-Object byte[] 22
+    $read = $tailStream.Read($eocd, 0, 22)
+    if ($read -ne 22 -or $eocd[0] -ne 0x50 -or $eocd[1] -ne 0x4B -or $eocd[2] -ne 0x05 -or $eocd[3] -ne 0x06) {
+      throw "SFX verification failed: end-of-central-directory record not found at end of $outputExe"
+    }
+    $totalEntries = [System.BitConverter]::ToUInt16($eocd, 10)
+    $cdOffset = [System.BitConverter]::ToUInt32($eocd, 16)
+    if ($totalEntries -ne $payloadFiles.Count) {
+      throw "SFX verification failed: expected $($payloadFiles.Count) entries, found $totalEntries"
+    }
+    $tailStream.Seek($stubLength + $cdOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $sig = New-Object byte[] 4
+    $read = $tailStream.Read($sig, 0, 4)
+    if ($read -ne 4 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x4B -or $sig[2] -ne 0x01 -or $sig[3] -ne 0x02) {
+      throw "SFX verification failed: central directory signature not found at stub+cdOffset in $outputExe"
     }
   } finally {
-    $verifyZip.Dispose()
+    $tailStream.Dispose()
   }
 
   $sizeMb = [Math]::Round((Get-Item $outputExe).Length / 1MB, 2)
