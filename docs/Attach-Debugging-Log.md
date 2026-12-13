@@ -1067,3 +1067,21 @@ CI qwords (client-set values identify its CallInfo permutation
 directly, as the closure dump did) plus T's frame-1 qwords.
 Next run: match rootci values against rootbase/roottop/rootstack
 to map client offsets, then port CallInfo in `lstate.h`.
+
+### 8.23 Client CallInfo permutation identified (func/base/top); active-frame census added
+
+Menu/in-game run on the §8.22 build (tid 21532 + 22212, same
+in-spawn crash, fault_addr now `0xFFFF…` = `rax=-4` at the same
+`movzx [rax+3]`). Root idle CI decode vs rootbase/roottop/
+rootstack: **client CallInfo = [base@+0x00, ?@+0x08, func@+0x10,
+top@+0x18, ?@+0x20, ?@+0x28]** (vendored: p/func/top/base/
+savedpc/packed). Slots on T are valid TValues (tt 7/6/7). Client
+precall/GC therefore reads `func` from vendored `top`'s slot —
+a stale stack TValue — matching the garbage-isC fault.
+
+Changes (this commit): guard emits `task invoke-ci3` — first
+registry thread with an active (non-idle) client Lua frame, its
+CI qwords distinguish savedpc/p/packed among the three zero
+slots. Port `CallInfo` in `lstate.h` once those roles are named;
+do not guess savedpc/p order blind — Lua-frame execution
+(pump chunk under the client VM) consumes both.

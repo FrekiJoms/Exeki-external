@@ -849,6 +849,46 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
                               static_cast<unsigned long long>(frame1[4]),
                               static_cast<unsigned long long>(frame1[5]));
                 emit("status", "", ci2_buf);
+                // Active client Lua frame census: scan registry array
+                // threads for one whose ci != base_ci (mid-execution);
+                // its qwords distinguish savedpc (code ptr) / p (Proto*)
+                // / packed ints among the three zero slots in the idle
+                // dump. Racy snapshot of a running thread -- diagnostic only.
+                char ci3_buf[512] = {};
+                uint64_t act_ci[6] = {};
+                uint64_t act_base = 0, act_top = 0, act_stack = 0;
+                bool act_found = false;
+                if (g_root && g_root->global) {
+                    LuaTable* reg = hvalue(&g_root->global->registry);
+                    if (reg && reg->array) {
+                        const int limit = reg->sizearray < 64 ? reg->sizearray : 64;
+                        for (int i = 0; i < limit && !act_found; ++i) {
+                            TValue* slot = &reg->array[i];
+                            if (!ttisthread(slot)) continue;
+                            lua_State* th = thvalue(slot);
+                            if (!th || !th->ci || th->ci == th->base_ci) continue;
+                            if (!readable(reinterpret_cast<uint64_t>(th->ci), sizeof(act_ci))) continue;
+                            std::memcpy(act_ci, th->ci, sizeof(act_ci));
+                            act_base = reinterpret_cast<uint64_t>(th->base);
+                            act_top = reinterpret_cast<uint64_t>(th->top);
+                            act_stack = reinterpret_cast<uint64_t>(th->stack);
+                            act_found = true;
+                        }
+                    }
+                }
+                std::snprintf(ci3_buf, sizeof(ci3_buf),
+                              "initializing: task invoke-ci3 active=%d actci=%llx,%llx,%llx,%llx,%llx,%llx actbase=%llx acttop=%llx actstack=%llx",
+                              act_found ? 1 : 0,
+                              static_cast<unsigned long long>(act_ci[0]),
+                              static_cast<unsigned long long>(act_ci[1]),
+                              static_cast<unsigned long long>(act_ci[2]),
+                              static_cast<unsigned long long>(act_ci[3]),
+                              static_cast<unsigned long long>(act_ci[4]),
+                              static_cast<unsigned long long>(act_ci[5]),
+                              static_cast<unsigned long long>(act_base),
+                              static_cast<unsigned long long>(act_top),
+                              static_cast<unsigned long long>(act_stack));
+                emit("status", "", ci3_buf);
             }
             if (!readable_ok || is_c == 0 || !f_in_image) {
                 lua_settop(T, base);
