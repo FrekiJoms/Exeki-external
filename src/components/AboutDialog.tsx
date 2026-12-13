@@ -2,7 +2,7 @@ import { BookOpen } from "lucide-react";
 import { BrandMark } from "./BrandMark";
 import { Modal } from "./Modal";
 import { SHORTCUTS } from "./KeyboardShortcuts";
-import { APP_VERSION, TARGET_PROFILE } from "../version";
+import { APP_AUTHOR, APP_VERSION, TARGET_PROFILE } from "../version";
 
 type AboutDialogProps = {
   open: boolean;
@@ -47,6 +47,7 @@ export function AboutDialog({ open, onClose, onOpenSettings }: AboutDialogProps)
           <BookOpen size={13} aria-hidden="true" />
           {TARGET_PROFILE}
         </span>
+        <span>Author · {APP_AUTHOR}</span>
       </div>
 
       <details className="settings-accordion">
