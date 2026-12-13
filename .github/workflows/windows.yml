@@ -46,6 +46,13 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run tauri -- build
+      - name: Package custom Windows installer
+        shell: pwsh
+        run: ./scripts/package-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exeki-windows-setup
+          path: src-tauri/target/release/bundle/installer/*.exe
       - uses: actions/upload-artifact@v4
         with:
           name: exeki-windows-nsis

@@ -35,6 +35,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed." }
   npm run tauri -- build
   if ($LASTEXITCODE -ne 0) { throw "Tauri Windows packaging failed." }
+  & (Join-Path $PSScriptRoot "package-installer.ps1")
+  if ($LASTEXITCODE -ne 0) { throw "Custom Windows installer packaging failed." }
 } finally {
   Pop-Location
 }

@@ -3,6 +3,8 @@ dist/
 *.tsbuildinfo
 src-tauri/target/
 src-tauri/gen/
+installer/src-tauri/target/
+installer/src-tauri/gen/
 src-tauri/worker/build/
 src-tauri/executor/build/
 src-tauri/executor/vendor/luau/.git/

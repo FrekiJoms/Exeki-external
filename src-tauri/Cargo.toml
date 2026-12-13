@@ -1,8 +1,8 @@
 ﻿[package]
 name = "exeki-external"
-version = "0.1.0"
+version = "1.0.0"
 description = "A local Luau workspace and sandbox"
-authors = ["Exeki"]
+authors = ["FrekiDev"]
 edition = "2024"
 rust-version = "1.94"
 

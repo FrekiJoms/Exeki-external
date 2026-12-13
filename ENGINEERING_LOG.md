@@ -140,6 +140,24 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   advancing 1,2,3… or a clean deadline error — never a frozen attempt 1).
 - Status: implemented, awaiting CI + live test.
 
+### D-012 — Custom frameless installer (Option C), FrekiDev publisher, v1.0.0
+- Issue: Installer used the stock Tauri NSIS wizard with `Exeki` publisher
+  and `0.1.0` version metadata.
+- Decision: Added a dedicated lightweight Tauri 2 + Rust self-extracting
+  ZIP installer crate (`installer/src-tauri/`) with a static frameless
+  dark cockpit UI (`installer/ui/`) matching Exeki External's tokens,
+  beginner-friendly copy, current-user-only install (`%LOCALAPPDATA%\Exeki External`),
+  native Win32 COM shortcuts, HKCU uninstall registration (`Publisher = FrekiDev`),
+  and a matching dark `--uninstall` flow. Bumped app version to `1.0.0`
+  and aligned `FrekiDev` across `src-tauri/tauri.conf.json` and `Cargo.toml`.
+  Wired `scripts/package-installer.ps1` into `scripts/build-windows.ps1`
+  and `.github/workflows/windows.yml` (`exeki-windows-setup` artifact,
+  keeping `exeki-windows-nsis` as fallback).
+- Validation: `npm run build`, `node --check installer/ui/app.js`, JSON
+  validation, and PowerShell parser checks passed locally; Rust/MSVC
+  installer build pending `.github/workflows/windows.yml` on `windows-2022`.
+- Status: implemented, awaiting CI build.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
