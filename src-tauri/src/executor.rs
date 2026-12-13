@@ -388,8 +388,14 @@ fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>
         let reader = BufReader::new(file);
         let mut last_detail = String::new();
         for line in reader.lines().flatten() {
-            session.last_event_ms.store(now_ms(), Ordering::SeqCst);
             let kind = parse_json_string_field(&line, "kind").unwrap_or_default();
+            // Pongs prove only that the service loop is alive; the
+            // watchdog must measure warmup *progress* (hello/status),
+            // otherwise a dead warmup thread with a live service loop
+            // would refresh the timestamp forever.
+            if kind != "pong" {
+                session.last_event_ms.store(now_ms(), Ordering::SeqCst);
+            }
             match kind.as_str() {
                 "hello" | "status" => {
                     let status = parse_json_string_field(&line, "status").unwrap_or_default();
