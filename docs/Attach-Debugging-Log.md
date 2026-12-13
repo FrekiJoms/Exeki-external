@@ -659,3 +659,54 @@ new stub sentinel `StubCallingBootstrap=21` written immediately before
 the call; poll keeps last-good status, caches `fault_stage`, polls at
 2 ms; fault VEH installs at bootstrap entry (RAII removal) instead of
 at CRT entry, and records the live status as `fault_stage`.
+
+### 8.9 Log analysis (payload + fault logs through PID 17616, 2026-12-13)
+
+`%TEMP%\exeki-payload.log` (1083 lines, 56 `ExekiStart` sessions,
+mtime 16:22) and `%TEMP%\exeki-fault.log` (13 pump-fault lines, zero
+bootstrap `pid=` lines) checked against source:
+
+- **Injection path now works end-to-end**: latest session PID 17616 ran
+  `ExekiStart` → pipe created → service timer → `HostInitialize ok` →
+  warmup, with no crash (contrast PID 1756 §8.8). Across the log 51/56
+  sessions reach `HostInitialize -> ok`; the 5 fragments stall right
+  after `service_loop entered` (blocked in pipe connect — repeated
+  `ExekiStart` into the same PID 25584 without restarting Roblox; the
+  prior payload still owns the pipe).
+- **Zero sessions ever reached `ready`** (`ready` count = 0). Of 15
+  warmup endings: 13× `error: Roblox's task library is not available on
+  this thread.`, 2× the fail-closed layout gate (§8.7 holder sessions).
+  The 13× pattern is deterministic: `main thread resolved via
+  registry` → pump steps newthread/anchor/configure/sandbox/compile
+  ok → `luau_load` ok (`load ok`) → `schedule_closure(T,"spawn")` fails
+  at `lua_getglobal(T,"task")` (`luau_host.cpp:354`) ~90 ms later.
+  Vendored-created keys work (`__exeki_*` globals, compile/load), the
+  client-created `task` key misses — prime suspect is TString
+  interning identity vs the client VM (vendored `strt` at
+  `global_State+0x50`, census-verified `task@node14` in main gt by raw
+  scan on PID 20868, which bypasses interning); the Dec-11
+  tmname/ttname fix (`6b2a6ab`) did not close it (still failing
+  2026-12-13). Secondary suspects: sandbox-proxy `__index` chain over
+  the ported LuaTable layout, or registry mainthread gt ≠ game VM gt.
+  Discriminator for next live run: log `task` lookup on root L
+  pre-sandbox, on T pre-sandbox, post-sandbox, and by raw gt node scan.
+  Likely fix shape: raw-find the existing `task` TString/table in root
+  gt and copy the table into T's gt under the vendored-interned key
+  (fixes both `schedule_closure` and the pump chunk's own
+  `task.spawn`/`task.wait` GETGLOBALs).
+- **Spawn faults in fault log are mostly misattributed**: 6×
+  `stage=spawn code=0xE06D7363` (C++ exception at kernelbase
+  `0x7FF9C2E1569A`) + latest on tid 7648 (PID 17616's hijacked
+  `ExekiStart` thread, not warmup tid 7668). Cause: pump VEH is
+  permanent and `g_pump_fault_active`/`g_pump_stage="spawn"` are never
+  disarmed on the `schedule_pump`-failure path
+  (`luau_host.cpp:1767-1769`), so the next unrelated in-game C++
+  exception gets logged as a pump spawn fault. Fix: disarm on failure
+  returns. Older real pump faults: anchor AV ×2 @ payload RVA
+  `0x1CCC4`, load AV @ `0x1E737`/`0x28B39`, load-debuginfo @ `0x28171`,
+  spawn AV inside Roblox image @ `0x7FF7061392A0` — none recur in the
+  latest session (load now passes).
+- **Silent death during scan**: PID 12396 stopped at `attempt 5, 9s`
+  with no error/fault line — the client died during `find_lua_state`
+  before the pump VEH installs (`luau_host.cpp:1758`), so scan-phase
+  faults are invisible. Install the pump VEH at warmup entry.
