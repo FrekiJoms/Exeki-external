@@ -23,7 +23,7 @@
 static const char* currfuncname(lua_State* L)
 {
     Closure* cl = L->ci > L->base_ci ? curr_func(L) : NULL;
-    const char* debugname = cl && cl->isC ? cl->c.debugname + 0 : NULL;
+    const char* debugname = cl && cl->isC && cl->c.debugname ? getstr(cl->c.debugname) : NULL;
 
     if (debugname && strcmp(debugname, "__namecall") == 0)
         return L->namecall ? getstr(L->namecall) : NULL;

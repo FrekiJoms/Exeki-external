@@ -608,6 +608,7 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
             resume_others();
             continue;
         }
+        FlushInstructionCache(process, reinterpret_cast<LPCVOID>(remote_stub), stub.size());
         DWORD old_protect = 0;
         if (!VirtualProtectEx(process, reinterpret_cast<LPVOID>(remote_stub), 0x1000, PAGE_EXECUTE_READ, &old_protect)) {
             last_error_text = last_error("VirtualProtectEx(stub)");
@@ -777,6 +778,16 @@ bool hijack_thread(HANDLE process, const std::vector<RemoteModule>& modules, Lau
                         std::to_string(early_exit) + ").";
                 return false;
             }
+            // Stub/stack are dead once NtContinue restored the victim
+            // (Ok observed + 500ms settle above); free them instead of
+            // leaking an executable stub page for the whole session.
+            // The args/control block stays: the payload fault recorder
+            // and injector diagnostics reference it by address.
+            {
+                std::string ignored;
+                remote_free(process, stub_page.address, ignored);
+                remote_free(process, stack.address, ignored);
+            }
             control.owned = false;
             stack.owned = false;
             stub_page.owned = false;
@@ -907,6 +918,7 @@ bool inject(HANDLE process, const std::vector<RemoteModule>& modules, const Inje
         remote_free(process, image_base, ignored);
         return false;
     }
+    FlushInstructionCache(process, reinterpret_cast<LPCVOID>(image_base), mapped.size());
 
     // Capture the bootstrap entry bytes exactly as mapped (post-reloc /
     // post-IAT) for the hijack pre-flight read-back check.

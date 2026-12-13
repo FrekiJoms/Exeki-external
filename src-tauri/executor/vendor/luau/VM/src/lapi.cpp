@@ -749,7 +749,7 @@ void lua_pushcclosurek(lua_State* L, lua_CFunction fn, const char* debugname, in
     Closure* cl = luaF_newCclosure(L, nup, getcurrenv(L));
     cl->c.f = fn;
     cl->c.cont = cont;
-    cl->c.debugname = debugname;
+    cl->c.debugname = debugname ? luaS_newlstr(L, debugname, strlen(debugname)) : NULL;
     L->top -= nup;
     while (nup--)
         setobj2n(L, &cl->c.upvals[nup], L->top + nup);

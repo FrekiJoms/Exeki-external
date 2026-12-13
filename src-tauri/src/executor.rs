@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -52,7 +52,18 @@ pub struct RemoteSession {
     /// pipe not yet open). The attach worker polls this and aborts instead of
     /// resurrecting a session the user already cancelled.
     pub cancelled: AtomicBool,
+    /// Last payload event time (epoch ms, updated by the pipe reader).
+    /// The attach watchdog uses it to fail a silently-dead payload
+    /// instead of hanging the dialog forever (PID 19172).
+    pub last_event_ms: AtomicU64,
     pipe: Mutex<Option<File>>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl RemoteSession {
@@ -218,10 +229,15 @@ fn resource_or_dev(app: &AppHandle, rel: &str, dev: &str) -> Result<PathBuf, Str
     if resource.is_file() {
         return Ok(resource);
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let p = manifest.join(dev);
-    if p.is_file() {
-        return Ok(p);
+    // Dev fallback only in debug builds: a packaged release missing a
+    // bundled resource must fail loudly, not silently inject a stale
+    // cargo-tree payload.
+    if cfg!(debug_assertions) {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let p = manifest.join(dev);
+        if p.is_file() {
+            return Ok(p);
+        }
     }
     Err(format!("Missing {rel}. Build the executor helpers first."))
 }
@@ -322,10 +338,57 @@ fn parse_json_string_field(line: &str, key: &str) -> Option<String> {
 }
 
 fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>>>>, session: Arc<RemoteSession>, file: File) {
+    // Attach watchdog: while state is "attaching", ping every 2s and fail
+    // the attach after 45s without any payload event (hello/status/pong).
+    // A payload whose service thread was terminated mid-handshake
+    // (PID 19172) otherwise hangs the dialog forever; legitimate warmup
+    // emits at least every 2s, so 45s of silence is a dead payload.
+    {
+        let wd_app = app.clone();
+        let wd_remote = remote.clone();
+        let wd_session = session.clone();
+        thread::spawn(move || {
+            let mut ping_id: u64 = 0;
+            loop {
+                thread::sleep(std::time::Duration::from_secs(2));
+                if wd_session.cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                if wd_session.get_state() != "attaching" {
+                    return;
+                }
+                ping_id += 1;
+                let _ = wd_session.send_json(&format!("{{\"command\":\"ping\",\"id\":{ping_id}}}"));
+                let last = wd_session.last_event_ms.load(Ordering::SeqCst);
+                if last != 0 && now_ms().saturating_sub(last) > 45_000 {
+                    wd_session.set_state("error");
+                    emit_status(
+                        &wd_app,
+                        AttachStatus {
+                            pid: wd_session.pid,
+                            client_version: wd_session.client_version.clone(),
+                            pipe_name: wd_session.pipe_name.clone(),
+                            state: "error".into(),
+                            detail: "Payload stopped responding during attach (no hello/status for 45s; its service thread may have been terminated). Detach and restart Roblox, then attach again.".into(),
+                        },
+                    );
+                    if let Ok(mut guard) = wd_remote.lock() {
+                        let is_same = guard.as_ref().map(|s| Arc::ptr_eq(s, &wd_session)).unwrap_or(false);
+                        if is_same {
+                            *guard = None;
+                        }
+                    }
+                    return;
+                }
+            }
+        });
+    }
     thread::spawn(move || {
+        session.last_event_ms.store(now_ms(), Ordering::SeqCst);
         let reader = BufReader::new(file);
         let mut last_detail = String::new();
         for line in reader.lines().flatten() {
+            session.last_event_ms.store(now_ms(), Ordering::SeqCst);
             let kind = parse_json_string_field(&line, "kind").unwrap_or_default();
             match kind.as_str() {
                 "hello" | "status" => {
@@ -368,11 +431,11 @@ fn spawn_pipe_reader(app: AppHandle, remote: Arc<Mutex<Option<Arc<RemoteSession>
                     });
                 }
                 "pong" => {}
-                "output" | "warning" | "error" | "completed" | "stopped" => {
+                "output" | "warning" | "error" | "compile_error" | "completed" | "stopped" => {
                     let run_id = parse_json_string_field(&line, "run_id").unwrap_or_default();
                     let text = parse_json_string_field(&line, "text").unwrap_or_default();
                     if !run_id.is_empty() {
-                        let mapped = if kind == "error" { "runtime_error" } else { kind.as_str() };
+                        let mapped = if kind == "error" || kind == "compile_error" { "runtime_error" } else { kind.as_str() };
                         emit_runtime(&app, runtime_event(&run_id, mapped, &text));
                     }
                 }
@@ -464,6 +527,7 @@ fn attach_process_blocking(
         pipe_name: pipe_full.clone(),
         state: Mutex::new("attaching".into()),
         cancelled: AtomicBool::new(false),
+        last_event_ms: AtomicU64::new(0),
         pipe: Mutex::new(None),
     });
     {
@@ -643,6 +707,12 @@ pub fn run_remote_script_impl(source: String, _app: AppHandle, remote: &Arc<Mute
     }
 
     let command = format!("{{\"command\":\"execute\",\"run_id\":\"{}\",\"source\":\"{}\"}}", run_id, escaped);
+    // The payload frame limit is 2 MiB + 4 KiB; escaped control-heavy
+    // source can expand well past the raw 1 MiB check above. Fail here
+    // with a clear error instead of wedging the payload service loop.
+    if command.len() > 2 * 1024 * 1024 {
+        return Err("Script exceeds the payload frame limit after escaping (2 MiB).".into());
+    }
     session.send_json(&command)?;
     Ok(run_id)
 }

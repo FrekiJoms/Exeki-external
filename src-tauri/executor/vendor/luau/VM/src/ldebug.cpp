@@ -225,7 +225,7 @@ static const char* getfuncname(Closure* cl)
     {
         if (cl->c.debugname)
         {
-            return cl->c.debugname;
+            return getstr(cl->c.debugname);
         }
     }
     else

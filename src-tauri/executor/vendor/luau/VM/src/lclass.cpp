@@ -43,7 +43,7 @@ LuauClass* luaR_newclass(
     // environment.
     Closure* constructor = luaF_newCclosure(L, 0, L->gt);
     constructor->c.f = luaR_createobject;
-    constructor->c.debugname = "luaR_createobject";
+    constructor->c.debugname = luaS_new(L, "luaR_createobject");
     constructor->c.cont = NULL;
     TValue* dest = luaH_setstr(L, classobject->metatable, L->global->tmname[TM_CALL]);
     LUAU_ASSERT(ttisnil(dest));

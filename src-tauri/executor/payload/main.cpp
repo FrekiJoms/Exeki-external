@@ -301,13 +301,26 @@ void service_loop(ServiceContext context) {
             send_hello(pipe, args);
             connected = true;
         }
+        bool detach_requested = false;
         for (;;) {
             std::string line;
             std::string read_error;
             const int result = pipe->read_line(line, kMaxFrame, read_error);
             if (result <= 0) break;
             payload_log("command received: " + line.substr(0, 80));
-            if (handle_command(pipe, line)) break;
+            if (handle_command(pipe, line)) {
+                detach_requested = true;
+                break;
+            }
+        }
+        if (detach_requested) {
+            // End the service loop and close the pipe handle so the
+            // pipe name frees up and the same PID can be re-injected
+            // without restarting Roblox. The pump chunk exits via
+            // __exeki_alive() on its next tick.
+            payload_log("detach: closing pipe and ending service loop");
+            pipe->close();
+            return;
         }
         pipe->disconnect();
         connected = false;

@@ -440,11 +440,17 @@ typedef struct Closure
     struct LuaTable* env; // 0x10
     union
     {
+        // 0.750 C-closure layout (live dump, task.spawn closure
+        // 0x20424f2b650): +0x18 heap TString* (debugname), +0x20
+        // VMValue3-encoded NULL (cont; stored == &field), +0x28 plain
+        // image function pointer (f). The vendored order (f, cont,
+        // debugname) read the debugname TString* as the function
+        // pointer and jumped into the heap (PIDs 21200/8208).
         struct
         {
-            lua_CFunction f; // 0x18
+            TString* debugname; // 0x18 plain TString*
             CLOSURE_CONT_ENC<lua_Continuation> cont; // 0x20
-            CLOSURE_DEBUGNAME_ENC<const char*> debugname; // 0x28
+            lua_CFunction f; // 0x28 plain
             TValue upvals[1]; // 0x30
         } c;
         struct
@@ -530,6 +536,7 @@ static_assert(offsetof(Proto, code) == 0x68, "Proto::code offset (0.750)");
 static_assert(offsetof(Proto, k) == 0x60, "Proto::k offset (0.750)");
 static_assert(sizeof(Proto) == 0xF0, "Proto size (0.750)");
 static_assert(offsetof(Closure, env) == 0x10, "Closure::env offset (0.749)");
+static_assert(offsetof(Closure, c) == 0x18, "Closure::c offset (0.750)");
 static_assert(offsetof(LuaTable, lsizenode) == 0x04, "LuaTable::lsizenode offset (0.750)");
 static_assert(offsetof(LuaTable, node) == 0x10, "LuaTable::node offset (0.750)");
 static_assert(offsetof(LuaTable, array) == 0x18, "LuaTable::array offset (0.750)");

@@ -392,7 +392,7 @@ static void dumpclosure(FILE* f, Closure* cl)
     if (cl->isC)
     {
         if (cl->c.debugname)
-            fprintf(f, ",\"name\":\"%s\"", cl->c.debugname + 0);
+            fprintf(f, ",\"name\":\"%s\"", getstr(cl->c.debugname));
 
         if (cl->nupvalues)
         {
@@ -486,7 +486,7 @@ static void dumpthread(FILE* f, lua_State* th)
 
                 if (cl->isC)
                 {
-                    fprintf(f, "\"frame:%s\"", cl->c.debugname ? cl->c.debugname : "[C]");
+                    fprintf(f, "\"frame:%s\"", cl->c.debugname ? getstr(cl->c.debugname) : "[C]");
                 }
                 else
                 {
@@ -798,7 +798,7 @@ static void enumclosure(EnumContext* ctx, Closure* cl)
 {
     if (cl->isC)
     {
-        enumnode(ctx, obj2gco(cl), sizeCclosure(cl->nupvalues), cl->c.debugname);
+        enumnode(ctx, obj2gco(cl), sizeCclosure(cl->nupvalues), cl->c.debugname ? getstr(cl->c.debugname) : NULL);
     }
     else
     {

@@ -914,3 +914,61 @@ Verification required on next live attach: `task invoke` line
 values; if `f_in_image=0`, port `Closure` C-layout from the dumped
 qwords (candidate fields at +0x18/+0x20/+0x28) before calling.
 Do not re-enable the unguarded call on a failed validation.
+
+### 8.19 C-closure layout ported from live dump + inject→ready hardening
+
+Live run on the guard build (session tid 10100, build stamp
+`Dec 13 2026 11:38:05` = the §8.18 artifact): probe
+`spawn_raw=function spawn_tag=7 spawn_addr=0x20424f2b650
+ensure=shadow entries=7 spawn_api=function`, post-load
+`spawn=function`, then the guard correctly blocked the call —
+**no crash, no new spawn fault** (previous-session faults unchanged).
+
+Dumped spawn closure `0x20424f2b650` (= `spawn_addr`, confirmed):
+isC=1, q18=`0x20424efa0b0` (heap), q20=`0x20424f2b670` (== &field,
+i.e. VMValue3-encoded NULL), q28=`0x7ff779a5cce0` (plain image
+pointer). Offline decode of every qword under VMValue1/2/3/4:
+no field except q28 decodes to an image pointer. **H1 (PROBABLE,
+falsifiable next run): client C-closure layout is rotated —
+debugname TString* plain @+0x18, cont (VMValue3) @+0x20,
+f plain @+0x28, upvals @+0x30.** Falsification: updated guard
+checks q28 is in executable client-image pages and q18 is a
+plausible TString (len/printable); failure still blocks cleanly.
+
+Changes (this commit):
+
+- `lobject.h` Closure.c reordered to H1; `c.debugname` is now
+  `TString*`. All vendored readers/writers fixed: `lapi`
+  (pushcclosurek interns the name), `lclass`, `laux`, `ldebug`,
+  `lgcdebug` (×3). This fixes both directions: vendored precall
+  reading client closures, and client VM calling our closures
+  (`print`, `__exeki_pump`, …) which previously had `f` written
+  at the client-wrong offset.
+- Guard updated to the +0x28 candidate + TString sanity + q30 in
+  the dump.
+- Host attach watchdog (`executor.rs`): session event timestamps,
+  ping every 2s while attaching, precise error after 45s of
+  silence (PID 19172 class). Release builds no longer fall back
+  to cargo-tree dev resources. Escaped-frame size enforced
+  host-side. `compile_error` events now mapped (previously
+  dropped by the reader match).
+- Detach actually detaches: pump chunk exits via `__exeki_alive`,
+  service loop terminates and closes the pipe (name frees;
+  same-PID re-inject possible).
+- Fault VEH installed at `HostInitialize` (stage=service) and no
+  longer disarmed by routine VC++ EH / thread-exit exceptions.
+- Opcode-table validation strengthened: ≥248 distinct bytes.
+- Scripts compile at enqueue on the service thread (not on the
+  client scheduler thread in `l_pump`).
+- Injector: `FlushInstructionCache` after image/stub writes;
+  stub+stack pages freed on bootstrap success (were leaked RX).
+
+Deferred (classified, not forgotten): service-thread supervision
+against Hyperion termination (host watchdog converts the hang to
+a clean error meanwhile); allocator freelist offsets + per-run
+anchor/ExtraSpace reaping (needs GC-safety evidence); `mt[]`
+offset pinning; `request` global (MCP-bridge pattern) — all
+after the first `ready`. Verification required: CI green on this
+commit, then live attach expecting `task invoke … f_in_image=1
+dbg_len=5(spawn) dbg_print=1` → `ready` → harmless script →
+second run → clean detach/reattach same PID.

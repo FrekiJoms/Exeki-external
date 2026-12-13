@@ -84,6 +84,7 @@ lua_State* g_root = nullptr;
 struct RunState {
     std::string id;
     std::string source;
+    std::string bytecode;  // compiled at enqueue time (service thread)
     std::atomic<bool> cancelled{false};
     std::atomic<bool> error_emitted{false};
     std::atomic<bool> completed_emitted{false};
@@ -673,39 +674,62 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
         }
     }
 
-    // Pre-call validation (PIDs 21200/8208): shadow/raw lookup now
-    // resolves task.<field> as a function, but calling it through the
-    // vendored precall (func = clvalue->c.f; func(L)) crashed the client
-    // at a heap RIP exactly client_task-0x31660 in both processes --
-    // the signature of a layout-misread C-closure function pointer
-    // being jumped to directly. Dump the closure's raw qwords and call
-    // ONLY when the vendored-layout reads (isC@+3, f@+0x18) describe a
-    // C closure whose f points into executable client-image pages;
+    // Pre-call validation (PIDs 21200/8208 crashes, latest-session dump):
+    // shadow/raw lookup resolves task.<field> as a function, but calling
+    // it through the vendored precall crashed the client at a heap RIP.
+    // The dumped spawn closure (0x20424f2b650) showed: q20 == &field
+    // (VMValue3-encoded NULL cont), q28 = plain image pointer, q18 =
+    // heap pointer -- i.e. the client C-closure layout is rotated vs
+    // the old vendored one (f@+0x28, debugname TString*@+0x18), now
+    // ported in lobject.h. Validate the +0x28 candidate (executable
+    // client-image page) and the +0x18 TString sanity before calling;
     // otherwise fail clean with the dump instead of crashing Roblox.
+    // This is the falsification test for that layout hypothesis: if
+    // f28 is not executable-image or +0x18 is not a plausible TString,
+    // the call is still blocked and the dump says why.
     {
         TValue* fn = T->top - 1;
-        char invoke_buf[512] = {};
+        char invoke_buf[640] = {};
         if (ttisfunction(fn)) {
             const uint64_t closure_addr = reinterpret_cast<uint64_t>(fn->value.gc);
-            uint8_t raw[0x30] = {};
+            uint8_t raw[0x38] = {};
             const bool readable_ok = closure_addr && readable(closure_addr, sizeof(raw)) &&
                                      read_block(closure_addr, raw, sizeof(raw));
-            uint64_t q[6] = {};
+            uint64_t q[7] = {};
             if (readable_ok) std::memcpy(q, raw, sizeof(q));
             const uint8_t is_c = readable_ok ? raw[0x03] : 0;
-            const uint64_t f_ptr = readable_ok ? q[3] : 0;  // +0x18
+            const uint64_t f_ptr = readable_ok ? q[5] : 0;  // +0x28 candidate f
             const bool f_in_image = readable_ok && is_c != 0 && pointer_in_client_image(f_ptr);
+            // +0x18 candidate debugname TString: len@+0x14, data@+0x18.
+            uint32_t dbg_len = 0;
+            bool dbg_printable = false;
+            if (readable_ok && q[3] && readable(q[3], 0x18) &&
+                read_value(q[3] + 0x14, dbg_len) && dbg_len <= 64) {
+                char text[65] = {};
+                if (readable(q[3], 0x18 + dbg_len) && read_block(q[3] + 0x18, text, dbg_len)) {
+                    dbg_printable = true;
+                    for (uint32_t i = 0; i < dbg_len; ++i) {
+                        const unsigned char ch = static_cast<unsigned char>(text[i]);
+                        if (ch < 32 || ch >= 127) dbg_printable = false;
+                    }
+                }
+            } else {
+                dbg_len = 0;
+            }
             std::snprintf(invoke_buf, sizeof(invoke_buf),
                           "initializing: task invoke field=%s closure=0x%llx readable=%d isC=%u "
-                          "f=0x%llx f_in_image=%d q8=0x%llx q10=0x%llx q18=0x%llx q20=0x%llx q28=0x%llx",
+                          "f28=0x%llx f_in_image=%d dbg_len=%u dbg_print=%d "
+                          "q8=0x%llx q10=0x%llx q18=0x%llx q20=0x%llx q28=0x%llx q30=0x%llx",
                           field, static_cast<unsigned long long>(closure_addr),
                           readable_ok ? 1 : 0, static_cast<unsigned>(is_c),
                           static_cast<unsigned long long>(f_ptr), f_in_image ? 1 : 0,
+                          static_cast<unsigned>(dbg_len), dbg_printable ? 1 : 0,
                           static_cast<unsigned long long>(q[1]),
                           static_cast<unsigned long long>(q[2]),
                           static_cast<unsigned long long>(q[3]),
                           static_cast<unsigned long long>(q[4]),
-                          static_cast<unsigned long long>(q[5]));
+                          static_cast<unsigned long long>(q[5]),
+                          static_cast<unsigned long long>(q[6]));
             emit("status", "", invoke_buf);
             if (!readable_ok || is_c == 0 || !f_in_image) {
                 lua_settop(T, base);
@@ -829,8 +853,13 @@ bool validate_profile(std::string& error) {
                 ++distinct;
             }
         }
-        if (distinct < 8) {
-            error = "The opcode lookup table does not look like an opcode permutation.";
+        // A real opcode permutation table is (near-)bijective: require
+        // >=248 distinct bytes. The old >=8 check passed arbitrary data,
+        // which would only surface later as the client VM executing
+        // garbage opcodes from our chunks.
+        if (distinct < 248) {
+            error = "The opcode lookup table does not look like an opcode permutation (distinct=" +
+                    std::to_string(distinct) + ").";
             return false;
         }
     }
@@ -1880,6 +1909,11 @@ void fail_run(const std::shared_ptr<RunState>& state, const std::string& kind, c
     finish_run(state);
 }
 
+int l_alive(lua_State* L) {
+    lua_pushboolean(L, !g_shutdown.load());
+    return 1;
+}
+
 int l_pump(lua_State* L) {
     (void)L;
     if (g_shutdown.load()) return 0;
@@ -1903,7 +1937,10 @@ int l_pump(lua_State* L) {
     }
 
     try {
-        const std::string bytecode = compile_chunk(wrap_source(state->source));
+        // Bytecode was compiled at enqueue time on the service thread;
+        // the fallback keeps any non-enqueue construction working.
+        const std::string bytecode =
+            state->bytecode.empty() ? compile_chunk(wrap_source(state->source)) : state->bytecode;
         state->source.clear();
         state->source.shrink_to_fit();
 
@@ -1986,6 +2023,15 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     if (!g_pump_fault_active || !info || !info->ExceptionRecord || !info->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // VC++ EH (0xE06D7363) and thread-exit (0x406D1388) exceptions are
+    // routine process noise; logging them also disarmed the recorder
+    // for a later real fault. Only hardware faults disarm + log.
+    {
+        const unsigned long code = static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode);
+        if (code == 0xE06D7363ul || code == 0x406D1388ul) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
     g_pump_fault_active = false;
     const char* temp = std::getenv("TEMP");
     char path[280] = {};
@@ -2009,7 +2055,7 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
 bool schedule_pump(lua_State* L, std::string& error) {
     static const char* pump_source =
         "task.spawn(function()\n"
-        "    while true do\n"
+        "    while __exeki_alive() do\n"
         "        local ok, err = pcall(__exeki_pump)\n"
         "        if not ok then __exeki_status('pump error: ' .. tostring(err)) end\n"
         "        task.wait(0.05)\n"
@@ -2048,6 +2094,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
 
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
+    set_global(T, "__exeki_alive", l_alive, nullptr);
 
     // Discriminator for task lookup: root API lookup, root raw content
     // scan, shadow binding result (entries copied, raw spawn member,
@@ -2317,6 +2364,14 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     g_found_pump_compatible = false;
     g_found_layout_diag.clear();
     g_warmup_deadline_set = false;
+    // Fault recorder from here on (service + warmup), not just warmup:
+    // service-loop faults before warmup previously left no trace.
+    g_pump_stage = "service";
+    g_pump_fault_active = true;
+    if (!g_pump_veh_installed) {
+        AddVectoredExceptionHandler(1, pump_fault_handler);
+        g_pump_veh_installed = true;
+    }
     g_warmup_started = true;
     return true;
 }
@@ -2329,6 +2384,7 @@ void HostRunWarmup() {
 void HostShutdown() {
     g_shutdown.store(true);
     g_ready.store(false);
+    disarm_pump_faults();
     // Warmup ran inline during HostInitialize; nothing to join.
     std::lock_guard<std::mutex> lock(g_state_mutex);
     for (const auto& entry : g_runs) {
@@ -2358,7 +2414,18 @@ bool HostEnqueue(const std::string& run_id, const std::string& source, std::stri
 
     auto state = std::make_shared<RunState>();
     state->id = run_id;
-    state->source = source;
+    // Compile here, on the pipe service thread, not later in l_pump on
+    // the client scheduler thread: compiler CPU must not jank the game
+    // thread, and compile errors surface immediately as enqueue errors.
+    try {
+        state->bytecode = compile_chunk(wrap_source(source));
+    } catch (const std::exception& exception) {
+        error = std::string("Compile failed: ") + exception.what();
+        return false;
+    } catch (...) {
+        error = "Compile failed.";
+        return false;
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
