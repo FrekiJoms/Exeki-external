@@ -195,6 +195,15 @@ set_target_properties(exeki-injection-test PROPERTIES OUTPUT_NAME "exeki-injecti
 target_link_options(exeki-injection-test PRIVATE /INCREMENTAL:NO)
 add_dependencies(exeki-injection-test exeki-payload)
 
+# Isolated vendored-VM test: sandbox proxy semantics + shadow-table copy
+# pattern used for the client `task` table (no client process involved).
+add_executable(exeki-sandbox-test tests/sandbox_proxy_test.cpp)
+target_link_libraries(exeki-sandbox-test PRIVATE exeki-luau-vm)
+set_target_properties(exeki-sandbox-test PROPERTIES OUTPUT_NAME "exeki-sandbox-test")
+target_compile_options(exeki-sandbox-test PRIVATE /W4 /EHsc)
+target_link_options(exeki-sandbox-test PRIVATE /INCREMENTAL:NO)
+
 enable_testing()
 add_test(NAME exeki-injection COMMAND $<TARGET_FILE:exeki-injection-test> $<TARGET_FILE:exeki-payload>)
 set_tests_properties(exeki-injection PROPERTIES WORKING_DIRECTORY $<TARGET_FILE_DIR:exeki-payload>)
+add_test(NAME exeki-sandbox-proxy COMMAND $<TARGET_FILE:exeki-sandbox-test>)

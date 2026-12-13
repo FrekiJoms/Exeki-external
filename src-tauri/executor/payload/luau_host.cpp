@@ -351,140 +351,317 @@ std::string compile_chunk(const std::string& source) {
     return Luau::compile(source, options, {}, &encoder);
 }
 
-// Read-only gt hash-node scan by key CONTENT. This avoids assuming client
+// Read-only table hash-node scan by key CONTENT. This avoids assuming client
 // and vendored TString pointers match while never mutating client hash data.
-bool raw_find_gt_string(LuaTable* table, const char* want, TValue& out, bool* is_table) {
-    if (is_table) *is_table = false;
-    if (!table || !want) return false;
-    if (table->lsizenode == 0 || table->lsizenode > 24) return false;
+//
+// Node layout (vendored LuaNode, census-verified on 0.750): val TValue at
+// +0 (value word at +0, tag int at +12), key TKey at +16 (value word at
+// +16, packed tt/next word at +28). TKey packs `tt : 4` in the LOW bits of
+// the +28 word and `next : 28` above it (lobject.h), so the key tag MUST
+// be masked with & 0xF. Comparing the raw byte at +28 (the previous code)
+// additionally required (next & 0xF) == 0 and could silently skip a
+// present key whose hash-chain offset low nibble is nonzero.
+struct RawField {
+    TValue value{};
+    uint32_t value_tag = 0;
+    uint64_t node_addr = 0;
+    uint64_t key_addr = 0;
+};
+
+bool raw_decode_node(uint64_t node, uint64_t& key_word, uint32_t& key_tag, uint32_t& value_tag,
+                     uint64_t value_words[2]) {
+    uint32_t key_tt_word = 0;
+    if (!read_value(node + 16, key_word) || !read_value(node + 28, key_tt_word) ||
+        !read_value(node + 12, value_tag) || !read_block(node, value_words, sizeof(uint64_t) * 2)) {
+        return false;
+    }
+    key_tag = key_tt_word & 0xFu;
+    return true;
+}
+
+bool raw_table_nodes(LuaTable* table, uint64_t& nodes_addr, size_t& count) {
+    nodes_addr = 0;
+    count = 0;
+    if (!table || table->lsizenode == 0 || table->lsizenode > 24) return false;
     LuaNode* nodes = table->node;
     if (!nodes || nodes == reinterpret_cast<LuaNode*>(Offsets::Luau::LuaH_DummyNode)) return false;
-    const size_t count = static_cast<size_t>(sizenode(table));
+    count = static_cast<size_t>(sizenode(table));
     if (count > std::numeric_limits<size_t>::max() / sizeof(LuaNode)) return false;
-    const size_t bytes = count * sizeof(LuaNode);
-    if (!readable(reinterpret_cast<uint64_t>(nodes), bytes)) return false;
+    nodes_addr = reinterpret_cast<uint64_t>(nodes);
+    return readable(nodes_addr, count * sizeof(LuaNode));
+}
+
+bool raw_key_equals(uint64_t key_word, uint32_t key_tag, const char* want, size_t want_len) {
+    if (key_tag != LUA_TSTRING) return false;
+    const uint64_t string = key_word;
+    if (!string || string > std::numeric_limits<uint64_t>::max() - 0x18 - want_len ||
+        !readable(string, 0x18 + want_len)) {
+        return false;
+    }
+    uint32_t string_len = 0;
+    if (!read_value(string + 0x14, string_len) || string_len != want_len) return false;
+    char text[64] = {};
+    if (want_len >= sizeof(text) || !read_block(string + 0x18, text, want_len) ||
+        std::memcmp(text, want, want_len) != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool raw_find_table_string(LuaTable* table, const char* want, RawField& out) {
+    out = RawField{};
+    if (!table || !want) return false;
+    uint64_t nodes_addr = 0;
+    size_t count = 0;
+    if (!raw_table_nodes(table, nodes_addr, count)) return false;
     const size_t want_len = std::strlen(want);
     for (size_t index = 0; index < count; ++index) {
-        // Read the observed client node slots and validate every pointer
-        // before examining string bytes.
+        if (index > (std::numeric_limits<uint64_t>::max() - nodes_addr) / sizeof(LuaNode)) continue;
+        const uint64_t node = nodes_addr + index * sizeof(LuaNode);
         uint64_t key_word = 0;
-        uint8_t key_tag = 0;
+        uint32_t key_tag = 0;
+        uint32_t value_tag = 0;
         uint64_t value_words[2] = {};
-        const uint64_t base = reinterpret_cast<uint64_t>(nodes);
-        if (index > (std::numeric_limits<uint64_t>::max() - base) / sizeof(LuaNode)) continue;
-        const uint64_t node = base + index * sizeof(LuaNode);
-        if (node > std::numeric_limits<uint64_t>::max() - 28 ||
-            !read_value(node + 16, key_word) ||
-            !read_value(node + 28, key_tag) ||
-            !read_block(node, value_words, sizeof(value_words))) {
-            continue;
-        }
-
-        // Client key TValue layout: pointer at node+16, tag at node+28.
-        if (key_tag != LUA_TSTRING) continue;
-        const uint64_t string = key_word;
-        if (!string || string > std::numeric_limits<uint64_t>::max() - 0x18 - want_len ||
-            !readable(string, 0x18 + want_len)) continue;
-        uint32_t string_len = 0;
-        if (!read_value(string + 0x14, string_len) || string_len != want_len) continue;
-        char text[16] = {};
-        if (want_len >= sizeof(text) ||
-            !read_block(string + 0x18, text, want_len) ||
-            std::memcmp(text, want, want_len) != 0) {
-            continue;
-        }
-
-        uint8_t value_tag = 0;
-        if (!read_value(node + 12, value_tag)) continue;
-        // The node's first TValue is a candidate; classify it using its
-        // separately read tag, not the vendored TValue tag member.
-        std::memcpy(&out, value_words, sizeof(out));
-        if (is_table) *is_table = value_tag == LUA_TTABLE;
+        if (!raw_decode_node(node, key_word, key_tag, value_tag, value_words)) continue;
+        if (!raw_key_equals(key_word, key_tag, want, want_len)) continue;
+        std::memcpy(&out.value, value_words, sizeof(out.value));
+        out.value_tag = value_tag;
+        out.node_addr = node;
+        out.key_addr = key_word;
         return true;
     }
     return false;
 }
 
-// Diagnoses task lookup on T and the raw root table; never changes client
-// global table storage based on unverified assumptions.
-bool ensure_task_global(lua_State* root, lua_State* thread, std::string* probe) {
-    lua_getglobal(thread, "task");
-    const bool direct = lua_istable(thread, -1);
-    lua_pop(thread, 1);
-    if (direct) {
-        if (probe) *probe = "direct";
-        return true;
+struct RawEntry {
+    std::string key;
+    TValue value{};
+    uint32_t value_tag = 0;
+    uint64_t key_addr = 0;
+};
+
+// Collect every live string-keyed hash entry of a client table, read-only.
+// Skips empty slots (nil values) and non-string keys. Only plausible
+// member names (1..128 bytes) are taken.
+bool raw_collect_table_strings(LuaTable* table, std::vector<RawEntry>& out, size_t max_entries = 512) {
+    out.clear();
+    uint64_t nodes_addr = 0;
+    size_t count = 0;
+    if (!raw_table_nodes(table, nodes_addr, count)) return false;
+    for (size_t index = 0; index < count; ++index) {
+        if (index > (std::numeric_limits<uint64_t>::max() - nodes_addr) / sizeof(LuaNode)) continue;
+        const uint64_t node = nodes_addr + index * sizeof(LuaNode);
+        uint64_t key_word = 0;
+        uint32_t key_tag = 0;
+        uint32_t value_tag = 0;
+        uint64_t value_words[2] = {};
+        if (!raw_decode_node(node, key_word, key_tag, value_tag, value_words)) continue;
+        if (key_tag != LUA_TSTRING || value_tag == LUA_TNIL) continue;
+        const uint64_t string = key_word;
+        if (!string || string > std::numeric_limits<uint64_t>::max() - 0x18 - 128 ||
+            !readable(string, 0x18)) {
+            continue;
+        }
+        uint32_t len = 0;
+        if (!read_value(string + 0x14, len) || len == 0 || len > 128) continue;
+        if (!readable(string, 0x18 + len)) continue;
+        char text[129] = {};
+        if (!read_block(string + 0x18, text, len)) continue;
+        RawEntry entry;
+        entry.key.assign(text, len);
+        std::memcpy(&entry.value, value_words, sizeof(entry.value));
+        entry.value_tag = value_tag;
+        entry.key_addr = key_word;
+        out.push_back(std::move(entry));
+        if (out.size() >= max_entries) break;
     }
-    if (!thread->gt) {
-        if (probe) *probe = "no-thread-gt";
-        return false;
-    }
-    if (!root || !root->gt) {
-        if (probe) *probe = "no-root-gt";
-        return false;
-    }
-    TValue value;
-    std::memset(&value, 0, sizeof(value));
-    bool root_value_is_table = false;
-    if (!raw_find_gt_string(root->gt, "task", value, &root_value_is_table)) {
-        if (probe) *probe = "raw-missing";
-        return false;
-    }
-    if (!root_value_is_table) {
-        if (probe) *probe = "raw-not-table";
-        return false;
-    }
-    // `luaL_sandboxthread` installs the original gt as __index of this proxy.
-    // The proxy should inherit task, so a miss is an ABI/proxy anomaly. The
-    // guarded setter attempts an explicit local binding without changing root.
-    if (thread->gt == root->gt) {
-        if (probe) *probe = "root-gt-lookup-miss";
-        return false;
-    }
-    if (thread->gt->readonly) {
-        if (probe) *probe = "distinct-gt-readonly";
-        return false;
-    }
-    if (thread->top >= thread->stack_last) {
-        if (probe) *probe = "stack-full";
-        return false;
-    }
-    *thread->top++ = value;
-    lua_setglobal(thread, "task");
-    lua_getglobal(thread, "task");
-    const bool copied = lua_istable(thread, -1);
-    lua_pop(thread, 1);
-    if (probe) {
-        *probe = copied ? "copied" : "proxy-write-missed";
-    }
-    return copied;
+    return true;
 }
 
-bool schedule_closure(lua_State* T, const char* field, std::string& error) {
-    lua_getglobal(T, "task");
-    if (!lua_istable(T, -1)) {
-        lua_pop(T, 1);
-        // Normal task lookup missed. Copy the confirmed root task table into
-        // the sandbox proxy and retry.
-        std::string probe;
-        if (!ensure_task_global(g_root, T, &probe)) {
-            error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
-            return false;
-        }
-        lua_getglobal(T, "task");
-        if (!lua_istable(T, -1)) {
-            lua_pop(T, 1);
-            error = "Roblox's task library is not available on this thread. (probe=" + probe + ")";
-            return false;
-        }
-    }
-    lua_getfield(T, -1, field);
-    if (!lua_isfunction(T, -1)) {
-        lua_pop(T, 2);
-        error = std::string("Roblox's task.") + field + " is not available on this thread.";
+struct TaskBindingDiag {
+    std::string probe;
+    uint64_t client_task = 0;
+    size_t entries = 0;
+    bool spawn_raw_found = false;
+    uint32_t spawn_raw_tag = 0;
+    uint64_t spawn_addr = 0;
+    bool spawn_api = false;
+};
+
+// Resolve the client `task` table in the root gt by CONTENT (raw scan),
+// copy every string-keyed member TValue verbatim into a vendored-created
+// shadow table, and bind that shadow as `task` in the thread's sandbox
+// proxy gt. The root gt and the client task table are never written;
+// only vendored-owned tables (the sandbox proxy and the shadow) change.
+//
+// Why a shadow (evidence, PIDs 19248/21628/2184 + 19024/8024/11656):
+// vendored API lookup on the CLIENT task table misses its
+// CLIENT-interned member keys -- after the task table itself was bound
+// into the proxy (thread_direct=table, ensure=copied), lua_getfield
+// (task, "spawn") still reported task.spawn unavailable. Vendored
+// luaH_getstr (ltable.cpp) requires a hash bucket decoded from the
+// vendored TString hash AND pointer identity with the vendored-interned
+// key (following the gnext chain); at least one of those does not hold
+// for client-created tables/keys (root_direct=missing while the raw
+// content scan finds `task` in the root gt). Copying a raw TValue into a
+// vendored table under a vendored-interned key is CONFIRMED to make
+// lookup succeed. The shadow extends that copy to every member, so both
+// the C-API scheduling calls here and bytecode GETIMPORT task.<member>
+// in pump/run chunks (executed by the client VM -- vendored
+// luau_execute forwards to Roblox::Luau_Execute) resolve member keys
+// interned through the same vendored path as the chunk constants.
+bool bind_task_shadow(lua_State* root, lua_State* thread, TaskBindingDiag* diag) {
+    TaskBindingDiag local;
+    auto fail = [&](const char* token) {
+        local.probe = token;
+        if (diag) *diag = local;
+        return false;
+    };
+    if (!thread || !thread->gt) return fail("no-thread-gt");
+    if (!root || !root->gt) return fail("no-root-gt");
+    if (thread->gt->readonly) return fail("distinct-gt-readonly");
+
+    RawField task_field;
+    if (!raw_find_table_string(root->gt, "task", task_field)) return fail("raw-missing");
+    if (task_field.value_tag != LUA_TTABLE) {
+        local.probe = "raw-not-table tag=" + std::to_string(task_field.value_tag);
+        if (diag) *diag = local;
         return false;
     }
-    lua_remove(T, -2);
+    local.client_task = reinterpret_cast<uint64_t>(task_field.value.value.gc);
+    auto* client_task = reinterpret_cast<LuaTable*>(task_field.value.value.gc);
+    std::vector<RawEntry> entries;
+    if (!raw_collect_table_strings(client_task, entries)) return fail("raw-task-nodes-unreadable");
+    local.entries = entries.size();
+    for (const RawEntry& entry : entries) {
+        if (entry.key == "spawn") {
+            local.spawn_raw_found = true;
+            local.spawn_raw_tag = entry.value_tag;
+            local.spawn_addr = reinterpret_cast<uint64_t>(entry.value.value.gc);
+            break;
+        }
+    }
+    if (entries.empty()) return fail("raw-task-empty");
+
+    const int top_before = lua_gettop(thread);
+    lua_createtable(thread, 0, 0);  // shadow table
+    for (const RawEntry& entry : entries) {
+        if (thread->top >= thread->stack_last) {
+            lua_settop(thread, top_before);
+            return fail("stack-full");
+        }
+        *thread->top++ = entry.value;
+        lua_setfield(thread, -2, entry.key.c_str());
+    }
+    lua_setglobal(thread, "task");  // pops the shadow into the proxy gt
+    lua_getglobal(thread, "task");
+    const bool bound = lua_istable(thread, -1);
+    if (bound) {
+        lua_getfield(thread, -1, "spawn");
+        local.spawn_api = lua_isfunction(thread, -1);
+        lua_pop(thread, 1);
+    }
+    lua_pop(thread, 1);
+    if (!bound) {
+        lua_settop(thread, top_before);
+        return fail("shadow-readback-missed");
+    }
+    local.probe = "shadow";
+    if (diag) *diag = local;
+    return true;
+}
+
+// Raw member lookup inside the client task table (root gt -> task table ->
+// member), by content only. Returns false when the table or the member
+// cannot be found/read; tag/addr describe the raw value when found.
+bool raw_task_member(const char* field, TValue& out, uint32_t& tag, uint64_t& addr) {
+    std::memset(&out, 0, sizeof(out));
+    tag = 0;
+    addr = 0;
+    if (!g_root || !g_root->gt || !field) return false;
+    RawField task_field;
+    if (!raw_find_table_string(g_root->gt, "task", task_field) ||
+        task_field.value_tag != LUA_TTABLE) {
+        return false;
+    }
+    auto* task_table = reinterpret_cast<LuaTable*>(task_field.value.value.gc);
+    RawField member;
+    if (!raw_find_table_string(task_table, field, member)) return false;
+    out = member.value;
+    tag = member.value_tag;
+    addr = reinterpret_cast<uint64_t>(member.value.value.gc);
+    return true;
+}
+
+// Schedule the closure on top of T's stack (entry invariant: closure is
+// the top element) through task.<field>. Lookup phases, smallest first:
+//  1. normal vendored API lookup (works when keys are vendored-consistent);
+//  2. shadow binding (bind_task_shadow) then API lookup on the shadow;
+//  3. raw member TValue pushed directly (bypasses hash bucket, pointer
+//     identity, chain and metatable handling on the client table).
+// Failure reports exactly which phase/lookups saw what (probe=...).
+bool schedule_closure(lua_State* T, const char* field, std::string& error) {
+    const int base = lua_gettop(T);
+    bool have_function = false;
+    std::string probe;
+
+    lua_getglobal(T, "task");
+    if (lua_istable(T, -1)) {
+        lua_getfield(T, -1, field);
+        if (lua_isfunction(T, -1)) {
+            have_function = true;
+        } else {
+            lua_pop(T, 1);
+        }
+    }
+
+    if (!have_function) {
+        lua_settop(T, base);
+        TaskBindingDiag diag;
+        if (bind_task_shadow(g_root, T, &diag)) {
+            probe = diag.probe;
+            lua_getglobal(T, "task");
+            if (lua_istable(T, -1)) {
+                lua_getfield(T, -1, field);
+                if (lua_isfunction(T, -1)) {
+                    have_function = true;
+                } else {
+                    lua_pop(T, 1);
+                }
+            }
+        } else {
+            probe = diag.probe;
+        }
+    }
+
+    if (!have_function) {
+        lua_settop(T, base);
+        TValue raw_value;
+        uint32_t raw_tag = 0;
+        uint64_t raw_addr = 0;
+        if (raw_task_member(field, raw_value, raw_tag, raw_addr)) {
+            (void)raw_addr;  // address kept for log correlation; tag gates the push
+            if (raw_tag == LUA_TFUNCTION && T->top < T->stack_last) {
+                *T->top++ = raw_value;
+                have_function = true;
+                probe += " raw=function";
+            } else {
+                probe += " raw=non-function tag=" + std::to_string(raw_tag);
+            }
+        } else {
+            probe += " raw=missing";
+        }
+        if (!have_function) {
+            lua_settop(T, base);
+            error = std::string("Roblox's task.") + field +
+                    " is not available on this thread. (probe=" + probe + ")";
+            return false;
+        }
+    }
+
+    // Stack is now [closure, fn] or [closure, task, fn]; drop the table
+    // and arrange [fn, closure] for the call.
+    if (lua_gettop(T) == base + 2) lua_remove(T, -2);
     lua_insert(T, -2);
 
     const int status = lua_pcall(T, 1, 0, 0);
@@ -1124,6 +1301,10 @@ uint64_t find_script_context_via_fake_datamodel() {
         const uint64_t count = span / stride;
         if (!count || count > 8192) continue;
         for (uint64_t i = 0; i < count; ++i) {
+            // Deadline/shutdown checks: this loop previously had none, so
+            // one slow scan here ran past the 60s warmup deadline with no
+            // heartbeat at all (PID 13568 stalled at "locating...", plan 6).
+            if ((i & 0xFF) == 0 && scan_aborted()) return 0;
             uint64_t child = 0;
             if (!read_value(begin + i * stride, child) || !child) continue;
             if (instance_class_name(child) == "ScriptContext") return child;
@@ -1161,6 +1342,7 @@ uint64_t find_script_context() {
                     const uint64_t count = span / sizeof(uint64_t);
                     if (count && count <= 8192) {
                         for (uint64_t index = 0; index < count; ++index) {
+                            if ((index & 0xFF) == 0 && scan_aborted()) return 0;
                             uint64_t job = 0;
                             if (!read_value(begin + index * sizeof(uint64_t), job) || !job) continue;
                             uint64_t vtable = 0;
@@ -1809,30 +1991,39 @@ bool schedule_pump(lua_State* L, std::string& error) {
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
 
-    // Discriminator for task lookup: records whether the main thread and
-    // pump thread resolve task directly and whether the root gt contains
-    // a content-equal key.
+    // Discriminator for task lookup: root API lookup, root raw content
+    // scan, shadow binding result (entries copied, raw spawn member,
+    // spawn readback through the shadow) and pump-thread API lookup.
+    // The build stamp distinguishes the tested artifact from the
+    // commit being inspected (probe/code mismatch, plan item 2).
     {
         lua_getglobal(L, "task");
         const bool root_task_direct = lua_istable(L, -1);
         lua_pop(L, 1);
-        TValue root_raw_value;
-        std::memset(&root_raw_value, 0, sizeof(root_raw_value));
-        bool root_raw_task_table = false;
-        const bool root_raw_task_found = L->gt &&
-            raw_find_gt_string(L->gt, "task", root_raw_value, &root_raw_task_table);
-        std::string task_probe;
-        ensure_task_global(L, T, &task_probe);
+        RawField root_raw_field;
+        const bool root_raw_found = L->gt && raw_find_table_string(L->gt, "task", root_raw_field);
+        const char* root_raw_state = !root_raw_found ? "missing"
+            : (root_raw_field.value_tag == LUA_TTABLE ? "table" : "non-table");
+        TaskBindingDiag diag;
+        bind_task_shadow(L, T, &diag);
         lua_getglobal(T, "task");
         const bool thread_task_direct = lua_istable(T, -1);
         lua_pop(T, 1);
+        const char* spawn_raw_state = !diag.spawn_raw_found ? "missing"
+            : (diag.spawn_raw_tag == LUA_TFUNCTION ? "function" : "non-function");
         emit("status", "",
              std::string("initializing: task probe root_direct=") +
                  (root_task_direct ? "table" : "missing") +
-                 " root_raw=" +
-                 (!root_raw_task_found ? "missing" : (root_raw_task_table ? "table" : "non-table")) +
+                 " root_raw=" + root_raw_state +
+                 " client_task=" + hex_off(diag.client_task) +
+                 " spawn_raw=" + spawn_raw_state +
+                 " spawn_tag=" + std::to_string(diag.spawn_raw_tag) +
+                 " spawn_addr=" + hex_off(diag.spawn_addr) +
                  " thread_direct=" + (thread_task_direct ? "table" : "missing") +
-                 " ensure=" + task_probe);
+                 " ensure=" + diag.probe +
+                 " entries=" + std::to_string(diag.entries) +
+                 " spawn_api=" + (diag.spawn_api ? "function" : "missing") +
+                 " build=" __DATE__ " " __TIME__);
     }
 
     g_pump_stage = "compile";
@@ -1857,6 +2048,25 @@ bool schedule_pump(lua_State* L, std::string& error) {
         return false;
     }
     set_proto_capabilities(closure->l.p);
+
+    // Post-load task/spawn state (plan item 1): after luau_load interned
+    // the chunk constants, does the pump thread still resolve the
+    // shadow-bound task table and its spawn member through the API?
+    {
+        lua_getglobal(T, "task");
+        const bool post_load_task = lua_istable(T, -1);
+        bool post_load_spawn = false;
+        if (post_load_task) {
+            lua_getfield(T, -1, "spawn");
+            post_load_spawn = lua_isfunction(T, -1);
+            lua_pop(T, 1);
+        }
+        lua_pop(T, 1);
+        emit("status", "",
+             std::string("initializing: task probe post-load task=") +
+                 (post_load_task ? "table" : "missing") +
+                 " spawn=" + (post_load_spawn ? "function" : "missing"));
+    }
 
     if (!schedule_closure(T, "spawn", error)) return false;
     return true;
@@ -1900,6 +2110,22 @@ void warmup_loop() {
     };
     while (!g_shutdown.load()) {
         ++attempt;
+        // Attempt-start marker (throttled like the heartbeats): separates
+        // "died inside find_script_context" from "died inside
+        // find_lua_state" in the payload log (plan item 6; PID 13568
+        // previously stopped at the initial locating line with no
+        // attempt/elapsed record at all).
+        {
+            const clock::time_point attempt_now = clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(attempt_now - last_heartbeat).count() >= 2) {
+                last_heartbeat = attempt_now;
+                const auto attempt_elapsed =
+                    std::chrono::duration_cast<std::chrono::seconds>(attempt_now - started_at).count();
+                emit("status", "",
+                     std::string("initializing: locating ScriptContext/Lua state (attempt ") +
+                         std::to_string(attempt) + ", " + std::to_string(attempt_elapsed) + "s)...");
+            }
+        }
         const uint64_t script_context = find_script_context();
         if (script_context) {
             report_progress();
@@ -1956,8 +2182,12 @@ void warmup_loop() {
                      " (attempt " + std::to_string(attempt) + ", " + std::to_string(elapsed) + "s)...");
         }
         if (now >= deadline) {
+            const auto deadline_elapsed =
+                std::chrono::duration_cast<std::chrono::seconds>(now - started_at).count();
             emit("status", "",
-                 "error: could not locate the Roblox Lua state. Join a game and attach again.");
+                 std::string("error: could not locate the Roblox Lua state (attempt ") +
+                     std::to_string(attempt) + ", " + std::to_string(deadline_elapsed) +
+                     "s, deadline reached). Join a game and attach again.");
             disarm_pump_faults();
             return;
         }
@@ -1965,8 +2195,16 @@ void warmup_loop() {
             Sleep(50);
         }
     }
-    // Shutdown exit (g_shutdown set while scanning): disarm so leftover
-    // stage/active state cannot misattribute later in-game exceptions.
+    // Shutdown exit (g_shutdown set while scanning): record the stop
+    // point, then disarm so leftover stage/active state cannot
+    // misattribute later in-game exceptions.
+    {
+        const auto shutdown_elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(clock::now() - started_at).count();
+        emit("status", "",
+             std::string("initializing: scan stopped by shutdown (attempt ") +
+                 std::to_string(attempt) + ", " + std::to_string(shutdown_elapsed) + "s).");
+    }
     disarm_pump_faults();
 }
 

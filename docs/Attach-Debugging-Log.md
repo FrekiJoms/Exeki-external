@@ -775,3 +775,82 @@ not been built or live-tested. Next evidence required: a fresh attach's
 `task probe root_direct=… root_raw=… thread_direct=… ensure=…` line, then
 check whether it reaches `pump step load ok`/`ready` or emits a new error.
 If Roblox exits, capture its exact PID and matching new fault-log entry.
+
+### 8.17 Task shadow binding: spawn-member lookup fix (PIDs 19248/21628/2184)
+
+Evidence classification (logs in `%TEMP%\exeki-payload.log` +
+`docs` above, source inspected):
+
+- **CONFIRMED**: PID 19248 (pre-`c66ba11` build): `root_direct=missing
+  root_raw=table thread_direct=missing ensure=distinct-gt` →
+  `task library is not available (probe=distinct-gt)`.
+- **CONFIRMED**: PIDs 21628/2184 (`c66ba11` build): `root_direct=missing
+  root_raw=table thread_direct=table ensure=copied`, pump load ok, then
+  `Roblox's task.spawn is not available on this thread.` Resolving
+  `task` as a table is not sufficient; the `spawn` member lookup on the
+  client task table fails. Same signature in 19024/8024/11656.
+- **CONFIRMED** (vendored source): `luaH_getstr` (`ltable.cpp`) requires
+  the hash bucket from the decoded TString hash, pointer identity with
+  the vendored-interned key, and a correctly decoded `gnext` chain.
+  `lua_getfield` goes through `luaV_gettable` → `luaH_getstr` with a
+  vendored-interned key. Root API lookup misses while the raw content
+  scan finds `task`, so at least one of bucket/identity/chain diverges
+  for client-created tables/keys. Which one is **UNVERIFIED** (the
+  probe below now distinguishes absent field / raw tag / raw address
+  vs API readback on the next live run).
+- **CONFIRMED latent bug** in the old raw scan: it compared the raw
+  BYTE at `node+28` to `LUA_TSTRING`. `TKey` packs `tt:4` (low bits)
+  and `next:28` in that word (`lobject.h`), so byte equality also
+  required `(next & 0xF) == 0` and could skip a present key. The new
+  scan masks `& 0xF` (cf. the `0x1C` comment in `validate_profile`).
+- **CONFIRMED**: fault log has no new entries matching PIDs
+  19248/21628/2184/13568; the reported client crash remains
+  unexplained and must be correlated by PID + a NEW fault record.
+- PID 13568 stalled at `locating ScriptContext/Lua state...` with no
+  attempt/elapsed line: `find_script_context` loops had no
+  `scan_aborted()` checks and no progress path, so a slow scan there
+  could run past the 60s deadline silently. External thread
+  termination (seen before, §8.5) remains possible and leaves no log.
+
+Fix (this commit, `payload/luau_host.cpp`):
+
+- `bind_task_shadow`: raw-scan the root gt for `task` (content only),
+  collect ALL live string-keyed members of the client task table
+  read-only, copy each TValue verbatim into a vendored-created shadow
+  table, and bind the shadow as `task` in the thread's sandbox proxy
+  gt. Root gt and the client task table are never written. This
+  extends the confirmed `copied` mechanism one level deeper and also
+  covers bytecode `GETIMPORT task.<member>` in pump/run chunks
+  (executed by the client VM; vendored `luau_execute` forwards to
+  `Roblox::Luau_Execute`), since shadow member keys and chunk
+  constants are interned through the same vendored path.
+- `schedule_closure` restructured into phases: API lookup → shadow
+  binding + API lookup → raw member TValue pushed directly. Failure
+  errors carry the probe (`shadow/raw=…`, tag) instead of a bare
+  "not available".
+- Diagnostics (plan item 1/2): pre-load probe now emits
+  `client_task=… spawn_raw=function|missing|non-function
+  spawn_tag=N spawn_addr=… entries=N spawn_api=… build=<__DATE__ __TIME__>`;
+  a post-load probe emits task/spawn API state after `luau_load`.
+- Discovery (plan item 6): `scan_aborted()` checks inside
+  `find_script_context` job/children loops; throttled attempt-start
+  marker per warmup attempt; deadline and shutdown-exit lines now
+  carry attempt + elapsed seconds.
+- Isolated harness (plan item 4): new `tests/sandbox_proxy_test.cpp`
+  (`exeki-sandbox-test`, ctest `exeki-sandbox-proxy`) exercising, in
+  the standalone vendored VM: sandbox proxy inheritance,
+  duplicate-TString pointer-identity miss, and the shadow
+  collect/copy/bind/call pattern. It does not substitute for the
+  live client.
+
+Verification status at this commit: source + logs inspected; no
+local MSVC/CMake (`Get-Command cmake/cl/cargo/gh` empty), so no
+local build was run — CI (`.github/workflows/windows.yml`) is the
+compile check for this commit. Live verification still required:
+fresh-process attach on the CI artifact for this commit, requiring
+probe `spawn_raw=function ensure=shadow spawn_api=function`,
+post-load `spawn=function`, `ready`, a harmless test script, a
+second run, and clean detach, with any client exit correlated to
+its PID and a new fault-log entry. Until then: **FIXED BUT NOT
+FULLY VERIFIED** (spawn-field resolution is the probable immediate
+failure; exact sub-mechanism and the client crash remain open).
