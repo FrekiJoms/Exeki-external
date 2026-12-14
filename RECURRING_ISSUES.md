@@ -29,6 +29,7 @@ Evidence detail: `docs/Attach-Debugging-Log.md`.
 | C-04 | Warmup thread terminated during scan | every attach on 0.750 | Extended continuous execution of mapped payload code (scan/VQ flood) detected/terminated externally | O(1) deterministic discovery (D-007/D-008) completing in «1s; minimize payload-code residency | **Open — primary blocker** |
 | C-05 | Roblox crash on attach (intermittent) | 2+ | Likely hijack/bootstrap race and/or pump touching client state with wrong-layout accesses; correlates with attach attempts, not read-only probes | Isolate via payload log stage markers; fix layout before pump (D-009); never probe-suspend threads in tests | Open |
 | C-06 | `lua_State` not found on 0.750 | every attach | Encrypted slot scheme + layout differ from all tested ops/keyings/layouts | Derive exact scheme live (NEXT_ACTIONS P0) | **Open — primary blocker** |
+| C-07 | Webview `fetch` to a remote API fails with "Failed to fetch" in the Tauri app but works in curl/browser | 1 (Script Library, D-014/D-015) | Tauri CSP `connect-src` in `tauri.conf.json` allows only `ipc:` — WebView2 blocks the request before the network; `img-src` likewise blocks remote thumbnails | Add each remote origin explicitly to `connect-src` (and `img-src` for images) in the CSP whenever a feature fetches remote data; test in the built Tauri binary, not just curl/browser | Resolved (D-015), awaiting rebuilt-binary verification |
 
 ## D. Performance / Bottlenecks
 

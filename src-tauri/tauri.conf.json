@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; font-src 'self' asset: data:; connect-src ipc: http://ipc.localhost; worker-src 'self' blob:; child-src blob:"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://scriptblox.com data:; font-src 'self' asset: data:; connect-src ipc: http://ipc.localhost https://scriptblox.com; worker-src 'self' blob:; child-src blob:"
     }
   },
   "bundle": {

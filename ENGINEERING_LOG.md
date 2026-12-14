@@ -210,6 +210,24 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   verified all 7 PNG frames in both `.ico` files plus `tauri.conf.json` parsing.
 - Status: resolved.
 
+### D-015 — Script Library fetch blocked by Tauri CSP (2026-12-14)
+- Issue: Script Library panel (D-014) showed "Could not load scripts /
+  Failed to fetch" deterministically in the Tauri app, while the same
+  ScriptBlox requests succeeded from curl in a shell (HTTP 200, CORS
+  `*` present).
+- Root cause: `src-tauri/tauri.conf.json` CSP was
+  `connect-src ipc: http://ipc.localhost` with no ScriptBlox origin, so
+  WebView2 blocked the webview `fetch` before it reached the network.
+  Dev/browser contexts have no such CSP, which is why shell/browser
+  tests passed.
+- Decision: Add only `https://scriptblox.com` to `connect-src` and
+  `img-src` (thumbnails) in the CSP; all other restrictions unchanged.
+- Validation: CSP inspected in source; exact mount/search requests
+  re-probed from shell (HTTP 200); `npm run build` passed. Native
+  end-to-end retest requires a rebuilt Tauri binary (CI
+  `.github/workflows/windows.yml`).
+- Status: fixed, awaiting rebuilt-binary verification.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
