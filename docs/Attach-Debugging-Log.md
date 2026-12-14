@@ -1355,3 +1355,14 @@ correct and PREPVARARGS was the blocker. User-script chunks
 (wrap_source function(...) form) still emit PREPVARARGS and
 remain blocked until its handler is identified for certain;
 pump loop itself needs no vararg handling.
+
+### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
+
+CI run for d9c4f29 failed deterministically in the "Build Roblox
+executor" step: luau_host.cpp:2465 error C3861 'isdead':
+identifier not found. The S8.31 extraction call
+setclvalue(T, T->top, inner_cl) expands via checkliveness to
+isdead(g, v), defined only in lgc.h, which luau_host.cpp never
+included (it had never used the setter macros before). Fix:
+#include "lgc.h" next to the lfunc.h include added in S8.31.
+No behavior change.

@@ -25,6 +25,7 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "lfunc.h"
+#include "lgc.h"  // setclvalue -> checkliveness -> isdead (S8.32 build fix)
 
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/BytecodeUtils.h"
