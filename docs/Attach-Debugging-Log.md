@@ -1128,3 +1128,46 @@ CI (windows.yml) is the first real build. Live re-attach pending:
 expect spawn to complete -> `ready` -> script output. If a fault
 still occurs, its line now carries pid/time/alloc so the owning
 attach and code region are identifiable without guessing.
+
+### 8.25 Post-CallInfo-fix crash: uninitialized Proto tail (+0xD0 chain garbage)
+
+Run on c44f529 (build Dec 14 2026 07:34:03, Roblox pid 1112,
+16:00:48): invoke-ci dump now perfectly client-shaped (base@0 =
+T base, p@8 = 0, func@0x10 = base-0x10, packed@0x28 =
+0x1ffffffff = nresults -1 | RETURN) -- the S8.24 CallInfo port
+works. But the crash persisted at the same precall RIP
+(alloc 0x7FF760640000 + RVA 0x244D887) with a new garbage class:
+fault_addr 0x3FCDD9FAD5 (same 0x3F...FAD5 pattern family as
+pre-fix runs 0x3F2875FAD5 / 0x3FA8F2FAD5 / 0x3F381EFAD5).
+
+Full client luaD_precall disassembly (fresh pid 14176, in-memory)
+decodes the fault loop exactly: for a Lua closure (isC==0),
+rcx=[closure+0x18] (Proto*), then loop { rax=[rcx+0xD0]; if null
+done; rcx=rax; closure->p=rax; al=byte[rax+3];
+closure->byte4=al; } -- a Proto chain walk through the +0xD0
+qword (optimized-variant chain; final node becomes ci->p at
+[r8+8], confirming client p@+0x08 / base@+0x00 / func@+0x10 /
+top@+0x18 / savedpc@+0x20 / nresults@+0x28 / flags@+0x2C once
+more). Our protos fault here because vendored luaF_newproto
+never initializes the Proto tail: optimized@+0x88,
+deoptimized@+0x90, execcount@+0xD0, cost@+0xD8, lazychunk@+0xE0
+are heap garbage (the allocator does not zero), so
+[proto+0xD0] = garbage pointee (0x3FCDD9FAD2 class, leftover
+heap-double bits) instead of NULL. Pre-fix this was masked by
+the earlier ci-layout crash at precall entry; the S8.24 fix let
+precall progress to the Lua-closure path (task.spawn resume of
+the vendored pump chunk under the client VM) where this second
+bug lives.
+
+Changes (this commit): luaF_newproto explicitly zeroes
+optimized/deoptimized/execcount/cost/lazychunk/_pad_proto.
+Chain head NULL = single-node chain = client precall keeps our
+proto as ci->p, the only correct state for protos without
+optimized variants (vendored VM never creates any).
+
+Verification: NOT built locally (no MSVC/CMake); CI is the first
+real build. Live re-attach pending on the same Roblox instance
+(pid 14176 was up and unattached at fix time). If precall now
+completes, expect spawn -> ready -> the pump chunk executing
+under the client VM; any next fault will be logged with
+pid/time/alloc and read directly from the logs.

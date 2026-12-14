@@ -59,6 +59,20 @@ Proto* luaF_newproto(lua_State* L)
     f->feedbackvecsize = 0;
     f->funid = 0;
 
+    // The allocator does not zero memory. Client luaD_precall walks
+    // a Proto chain through [proto+0xD0] (and dereferences each
+    // node); heap garbage there crashed the client VM the first
+    // time it precall'd one of our Lua closures (task.spawn resume
+    // of the pump chunk; fault_addr 0x3FCDD9FAD5 class). Our protos
+    // have no optimized variants, so the whole tail must start as
+    // NULL/0. See log S8.25.
+    f->optimized = NULL;
+    f->deoptimized = NULL;
+    f->execcount = 0;
+    f->cost = 0;
+    f->lazychunk = NULL;
+    f->_pad_proto = 0;
+
     return f;
 }
 
