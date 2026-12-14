@@ -346,7 +346,7 @@ public:
             case LOP_GETTABLEKS: stored = 126; break;
             case LOP_LOADKX: stored = 250; break;
             case LOP_NEWCLOSURE: stored = 95; break;
-            case LOP_PREPVARARGS: stored = 161; break;
+            case LOP_PREPVARARGS: stored = 200; break;  // S8.32: live-proto ground truth (only vararg proto starts with 200)
             default: break;
             }
             data[index] = (data[index] & ~0xFFu) | stored;
@@ -2459,6 +2459,8 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // PREPVARARGS identification is only probable; every c511772
     // run died silently before l_alive). The inner function's first
     // instruction is GETGLOBAL __exeki_alive.
+    emit("status", "", std::string("initializing: pump main sizep=") +
+                             std::to_string(closure->l.p->sizep));
     if (closure->l.p->sizep > 0 && closure->l.p->p[0]) {
         Proto* inner = closure->l.p->p[0];
         lua_pop(T, 1);
@@ -2466,6 +2468,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
         setclvalue(T, T->top, inner_cl);
         T->top++;
         closure = inner_cl;
+        emit("status", "", "initializing: pump inner extracted");
     }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned

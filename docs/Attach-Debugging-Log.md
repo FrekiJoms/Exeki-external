@@ -1356,6 +1356,30 @@ correct and PREPVARARGS was the blocker. User-script chunks
 remain blocked until its handler is identified for certain;
 pump loop itself needs no vararg handling.
 
+### 8.32 Live proto ground truth: PREPVARARGS=200, header layout confirmed
+
+Heap scan of the live client (pid 16804) found real protos
+(CorePackages sources, tt=14, VMValue2-decodable source,
+codeentry==code). Header bytes across 10 protos: +4 in 0..3
+(numparams), +5 mostly 0 with a single 1 (is_vararg), matching
+the S8.30 swap direction. The ONLY proto with +5=1 (vararg)
+is the ONLY one starting with stored opcode 200 -- so
+LOP_PREPVARARGS = 200, not 161 (stored161 reads
+byte[proto+4] in a vararg-count computation, matching
+GETVARARGS semantics). Also observed in live code:
+LOADNIL=183 (R2..R5 nil-ing at chunk start), GETIMPORT=57
+(AUX path-encoded 0x40000000/0x80000400), MOVE=24,
+LOADN=164, NEWCLOSURE=95 patterns consistent with prior IDs.
+
+Changes (this commit): encoder map LOP_PREPVARARGS 161->200;
+schedule_pump emits main sizep + inner-extracted markers so
+the next run proves the bypass engaged (previous silent
+deaths may have taken the sizep==0 no-extraction path).
+Still unverified live: GETGLOBAL->7 / CALL->8 identifications
+(stored7 handler reads base[A] value pre-call, SETGLOBAL-like;
+if l_alive marker still never fires, GETGLOBAL is the next
+false identification to re-derive from proto byte patterns).
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
