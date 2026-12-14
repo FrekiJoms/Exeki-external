@@ -905,7 +905,14 @@ bool schedule_closure(lua_State* T, const char* field, std::string& error) {
     if (lua_gettop(T) == base + 2) lua_remove(T, -2);
     lua_insert(T, -2);
 
+    // Boundary emits (S8.27): the memset build died silently inside
+    // this pcall with no VEH line. Enter/return markers plus the
+    // l_alive/l_pump first-entry emits localize the death point in
+    // the client-executed chunk on the next run.
+    emit("status", "", "initializing: task invoke-call");
     const int status = lua_pcall(T, 1, 0, 0);
+    emit("status", "", std::string("initializing: task invoke-returned status=") +
+                             std::to_string(status));
     if (status != LUA_OK) {
         const char* value = lua_tostring(T, -1);
         error = value ? value : "task scheduling failed.";
@@ -2074,12 +2081,25 @@ void fail_run(const std::shared_ptr<RunState>& state, const std::string& kind, c
 }
 
 int l_alive(lua_State* L) {
+    // S8.27 boundary marker: proves client precallC reached the
+    // chunk's first host call. Remove once spawn is verified.
+    static std::atomic<bool> entered{false};
+    if (!entered.exchange(true)) {
+        emit("status", "", "initializing: pump chunk entered l_alive");
+    }
     lua_pushboolean(L, !g_shutdown.load());
     return 1;
 }
 
 int l_pump(lua_State* L) {
     (void)L;
+    // S8.27 boundary marker: proves the chunk executed through
+    // __exeki_alive + pcall(__exeki_pump) under the client VM.
+    // Remove once spawn is verified.
+    static std::atomic<bool> entered{false};
+    if (!entered.exchange(true)) {
+        emit("status", "", "initializing: pump chunk entered l_pump");
+    }
     if (g_shutdown.load()) return 0;
 
     std::shared_ptr<RunState> state;

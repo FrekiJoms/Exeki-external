@@ -1200,3 +1200,33 @@ fault logged and no progress -- unresolved, possibly an
 instance-dependent task-probe scan hang; not the precall crash
 (no fault line, process alive). Revisit only if it reproduces
 on the fixed build.
+
+### 8.27 Silent crash inside lua_pcall on memset build; boundary instrumentation added
+
+Run on 4ec73db (build Dec 14 2026 08:32:48, Roblox pid 10268,
+19:12:32, pump tid 1952): invoke-ci dump again perfectly
+client-shaped, then the client process died inside
+lua_pcall(task.spawn) -- no VEH fault line (handler armed,
+stage=spawn), no "ready" emit (warmup :2464), no "error:" emit
+(:2469). User confirmed the client crashed on its own (manual
+close falsified). Death bounded by source to inside the pcall
+at schedule_closure:908: a dispatchable AV would have logged
+stage=spawn like every pre-memset run, so termination is
+non-VEH-visible (fail-fast / client fatal exit during client
+VM execution of the pump chunk's first iteration), or an
+exception class the VEH never sees. H2 (proto+0xD0 field) fix
+is therefore PROBABLE -- precall loop no longer faults -- with
+death moved downstream into chunk execution; suspect H4
+(proto header byte layout / code semantics read by client
+luaV_execute) as the next trace target, not yet evidenced.
+
+Changes (this commit, instrumentation only -- no behavior
+change): schedule_closure emits "task invoke-call" before
+lua_pcall and "task invoke-returned status=N" after; l_alive
+and l_pump emit one-time first-entry markers. Next run
+localizes death to: inside pcall before alive / between alive
+and pump / inside pump / at wait-yield / after pcall return.
+
+Verification: NOT built locally (no MSVC/CMake); CI first.
+Live re-attach pending on a fresh Roblox instance; leave the
+instance running after attach and read logs directly.
