@@ -1230,3 +1230,51 @@ and pump / inside pump / at wait-yield / after pcall return.
 Verification: NOT built locally (no MSVC/CMake); CI first.
 Live re-attach pending on a fresh Roblox instance; leave the
 instance running after attach and read logs directly.
+
+### 8.28 Opcode permutation: profile encoder table wrong for 0.750; recovered mapping hardcoded
+
+Instrumented run (build Dec 14 2026 11:21:15, tid 2896): died
+inside lua_pcall after "task invoke-call", before l_alive entry,
+no VEH line. Client execute disassembly (fresh pid 20424) shows
+dispatch: stored_byte-5 -> class table (RVA 0x2494534) -> handler
+table (RVA 0x24943B8); unmapped stored bytes land on class 94 at
+RVA 0x2493CF7 whose first instructions are `mov ecx,0x25;
+int 0x29` -- a fail-fast that bypasses VEH, explaining the
+silent deaths. The vendored RuntimeEncoder permutes via the
+profile OpcodeLookupTable (RVA 0x692C940, slot=opcode*227): that
+table matches 0/14 handler-semantics mappings recovered from
+the dispatch tables, no byte table satisfying the confirmed
+mappings exists anywhere in the client image (256MB scan, all
+modules), and no *227/direct/inverse formula fits it -- it is a
+stale candidate from another client version (profile itself
+marked it UNVERIFIED). Every chunk compiled through it therefore
+contained garbage stored bytes and fastfailed on first dispatch
+under the client VM.
+
+Recovered mapping (upstream LOP -> stored byte) from dispatch
+tables + handler semantics, pattern-confirmed unless noted:
+LOADNIL 2->183, LOADB 3->169, LOADN 4->164, MOVE 6->24,
+GETGLOBAL 7->7, CALL 21->8, RETURN 22->16, JUMP 23->206,
+JUMPBACK 24->5, JUMPIF 25->220, JUMPIFNOT 26->64, SUB 34->15,
+MULK 41->25, DIVK 42->34. Also identified but not yet mapped:
+LOADKX->250, GETTABLEKS->126, NEWCLOSURE->95, DUPTABLE->215,
+GETUDATAKS-family->177, LOADNIL/LOADB/LOADN above; LOADK plain
+handler not yet isolated.
+
+Changes (this commit):
+- RuntimeEncoder: hardcoded recovered mapping; profile table no
+  longer consulted. Unmapped opcodes pass through (client
+  fastfail if executed -- extend table as handlers are ID'd).
+- Pump chunk simplified to loop-only form (spawned directly; no
+  wrapper closure, error-string branch, or constants) using only
+  GETGLOBAL/CALL/JUMPIFNOT/JUMPBACK/RETURN.
+- schedule_pump copies client task.wait into T globals as
+  __exeki_wait after shadow binding, avoiding GETTABLEKS in the
+  chunk (wait() with no argument resumes next frame).
+
+Verification: NOT built locally (no MSVC/CMake); CI first.
+Live re-attach on the new build is the falsification test:
+expect invoke-call -> entered l_alive -> entered l_pump ->
+invoke-returned -> ready. If GETGLOBAL/CALL/JUMPBACK ids are
+wrong, death stays before l_alive and the map gets corrected
+handler-by-handler from full-window reads.

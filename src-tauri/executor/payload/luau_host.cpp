@@ -312,12 +312,38 @@ int l_status(lua_State* L) {
 class RuntimeEncoder final : public Luau::BytecodeEncoder {
 public:
     void encode(uint32_t* data, size_t count) override {
-        const auto* lookup = reinterpret_cast<const uint8_t*>(Offsets::Luau::OpcodeLookupTable);
-        if (!lookup) return;
+        // S8.28: the profile OpcodeLookupTable (RVA 0x692C940) does NOT
+        // describe this client's dispatch -- 0/14 recovered mappings
+        // matched it under the old slot=opcode*227 formula, and no
+        // byte table satisfying the confirmed mappings exists anywhere
+        // in the client image (256MB scan). The mapping below was
+        // recovered directly from the 0.750 client execute dispatch
+        // tables (stored-5 -> class -> handler) + handler semantics.
+        // Unmapped opcodes pass through unchanged; executing one under
+        // the client VM hits its fail-fast default (int 0x29), so only
+        // mapped opcodes are safe in client-executed chunks. Extend
+        // this table as further handlers are identified.
         for (size_t index = 0; index < count;) {
             const uint8_t opcode = LUAU_INSN_OP(data[index]);
-            const uint8_t slot = static_cast<uint8_t>(opcode * 227);
-            data[index] = (data[index] & ~0xFFu) | lookup[slot];
+            uint8_t stored = opcode;
+            switch (opcode) {
+            case LOP_LOADNIL: stored = 183; break;
+            case LOP_LOADB: stored = 169; break;
+            case LOP_LOADN: stored = 164; break;
+            case LOP_MOVE: stored = 24; break;
+            case LOP_GETGLOBAL: stored = 7; break;
+            case LOP_CALL: stored = 8; break;
+            case LOP_RETURN: stored = 16; break;
+            case LOP_JUMP: stored = 206; break;
+            case LOP_JUMPBACK: stored = 5; break;
+            case LOP_JUMPIF: stored = 220; break;
+            case LOP_JUMPIFNOT: stored = 64; break;
+            case LOP_SUB: stored = 15; break;
+            case LOP_MULK: stored = 25; break;
+            case LOP_DIVK: stored = 34; break;
+            default: break;
+            }
+            data[index] = (data[index] & ~0xFFu) | stored;
             index += Luau::getOpLength(static_cast<LuauOpcode>(opcode));
         }
     }
@@ -2272,14 +2298,17 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
 }
 
 bool schedule_pump(lua_State* L, std::string& error) {
+    // S8.28: loop-only chunk spawned directly (no wrapper closure,
+    // no string/error branch, no constants) so its opcode set stays
+    // within the recovered encoder mapping: GETGLOBAL, CALL,
+    // JUMPIFNOT, JUMPBACK, RETURN. __exeki_pump is a host C function
+    // with internal error handling; __exeki_wait is a copy of the
+    // client task.wait function installed below (avoids GETTABLEKS).
     static const char* pump_source =
-        "task.spawn(function()\n"
-        "    while __exeki_alive() do\n"
-        "        local ok, err = pcall(__exeki_pump)\n"
-        "        if not ok then __exeki_status('pump error: ' .. tostring(err)) end\n"
-        "        task.wait(0.05)\n"
-        "    end\n"
-        "end)\n";
+        "while __exeki_alive() do\n"
+        "    __exeki_pump()\n"
+        "    __exeki_wait()\n"
+        "end\n";
 
     const int original_top = lua_gettop(L);
     lua_State* T = lua_newthread(L);
@@ -2349,6 +2378,19 @@ bool schedule_pump(lua_State* L, std::string& error) {
                  " spawn_api=" + (diag.spawn_api ? "function" : "missing") +
                  " build=" __DATE__ " " __TIME__);
     }
+
+    // Copy client task.wait into T globals as __exeki_wait (S8.28):
+    // the shadow probe above bound the client task table on T.
+    lua_getglobal(T, "task");
+    if (lua_istable(T, -1)) {
+        lua_getfield(T, -1, "wait");
+        if (lua_isfunction(T, -1)) {
+            lua_setglobal(T, "__exeki_wait");
+        } else {
+            lua_pop(T, 1);
+        }
+    }
+    lua_pop(T, 1);
 
     g_pump_stage = "compile";
     const std::string bytecode = compile_chunk(pump_source);
