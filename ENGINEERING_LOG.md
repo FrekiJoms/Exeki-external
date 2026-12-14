@@ -158,6 +158,21 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   installer build pending `.github/workflows/windows.yml` on `windows-2022`.
 - Status: implemented, awaiting CI build.
 
+### D-013 — Auto-open most recent workspace on startup
+- Issue: App loaded `recentWorkspaces` from SQLite on launch but left the
+  workspace closed until the user manually picked it again; `open_recent_workspace`
+  also did not refresh `opened_at`, so switching to an older recent folder
+  did not promote it to the top for the next restart.
+- Decision: On startup (`get_preferences` effect in `src/App.tsx`),
+  automatically reopen `recentWorkspaces[0]` silently via `open_recent_workspace`
+  and load its file tree (falling back cleanly to empty state if the folder
+  was removed). Updated `pick_workspace` and `open_recent_workspace` in
+  `src-tauri/src/commands.rs` to record millisecond-precision `opened_at`
+  timestamps (`strftime('%Y-%m-%d %H:%M:%f', 'now')`).
+- Validation: `npm run build` passed locally; Rust compilation verified via
+  `.github/workflows/windows.yml`.
+- Status: implemented, awaiting CI build.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,

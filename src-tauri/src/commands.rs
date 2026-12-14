@@ -57,7 +57,7 @@ pub fn pick_workspace(app: AppHandle, state: State<'_, AppState>) -> Result<Opti
     if !canonical.is_dir() { return Err("The selected workspace is not a folder.".into()); }
     *lock(&state.workspace)? = Some(canonical.clone());
     let connection = lock(&state.database)?;
-    connection.execute("INSERT INTO recent_workspaces(path) VALUES (?1) ON CONFLICT(path) DO UPDATE SET opened_at=CURRENT_TIMESTAMP", [canonical.to_string_lossy().as_ref()]).map_err(|error| error.to_string())?;
+    connection.execute("INSERT INTO recent_workspaces(path, opened_at) VALUES (?1, strftime('%Y-%m-%d %H:%M:%f', 'now')) ON CONFLICT(path) DO UPDATE SET opened_at=strftime('%Y-%m-%d %H:%M:%f', 'now')", [canonical.to_string_lossy().as_ref()]).map_err(|error| error.to_string())?;
     connection.execute("DELETE FROM recent_workspaces WHERE path NOT IN (SELECT path FROM recent_workspaces ORDER BY opened_at DESC LIMIT 8)", []).map_err(|error| error.to_string())?;
     Ok(Some(canonical.to_string_lossy().into_owned()))
 }
@@ -73,6 +73,7 @@ pub fn open_recent_workspace(root: String, state: State<'_, AppState>) -> Result
         |row| row.get(0),
     ).map_err(|error| error.to_string())?;
     if !allowed { return Err("Choose a workspace using Open workspace first.".into()); }
+    connection.execute("UPDATE recent_workspaces SET opened_at = strftime('%Y-%m-%d %H:%M:%f', 'now') WHERE path = ?1", [canonical.to_string_lossy().as_ref()]).map_err(|error| error.to_string())?;
     drop(connection);
     *lock(&state.workspace)? = Some(canonical.clone());
     Ok(canonical.to_string_lossy().into_owned())

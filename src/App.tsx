@@ -282,8 +282,10 @@ export default function App() {
 
   useEffect(() => {
     if (!desktop) return;
+    let cancelled = false;
     void invoke<{ fontSize: number; recentWorkspaces: string[] }>("get_preferences")
-      .then((prefs) => {
+      .then(async (prefs) => {
+        if (cancelled) return;
         preferencesLoadedRef.current = true;
         if (typeof prefs.fontSize === "number" && prefs.fontSize >= 11 && prefs.fontSize <= 22) {
           setSettings((current) => {
@@ -293,11 +295,44 @@ export default function App() {
             return next;
           });
         }
-        setRecentWorkspaces(prefs.recentWorkspaces ?? []);
+        const recent = prefs.recentWorkspaces ?? [];
+        setRecentWorkspaces(recent);
+
+        if (recent.length > 0 && !workspaceRef.current) {
+          try {
+            const selected = await invoke<string>("open_recent_workspace", { root: recent[0] });
+            if (cancelled || workspaceRef.current) return;
+            setWorkspace(selected);
+            setRecentWorkspaces((current) =>
+              [selected, ...current.filter((item) => item !== selected)].slice(0, 8),
+            );
+            setFilesLoading(true);
+            setFilesError("");
+            try {
+              const entries = await invoke<TreeEntry[]>("list_workspace_files");
+              if (!cancelled) {
+                setFiles(entries);
+              }
+            } catch (error) {
+              if (!cancelled) {
+                setFilesError(errorMessage(error));
+              }
+            } finally {
+              if (!cancelled) {
+                setFilesLoading(false);
+              }
+            }
+          } catch {
+            // If the last workspace folder no longer exists, stay cleanly in the empty state.
+          }
+        }
       })
       .catch(() => {
         preferencesLoadedRef.current = true;
       });
+    return () => {
+      cancelled = true;
+    };
   }, [desktop]);
 
   useEffect(() => {
