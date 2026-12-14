@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="squircleBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#171f2b" />
+      <stop offset="100%" stop-color="#0e131b" />
+    </linearGradient>
+    <radialGradient id="dotGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#d8b77c" stop-opacity="0.28" />
+      <stop offset="55%" stop-color="#d8b77c" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#d8b77c" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="squircleClip">
+      <rect x="88" y="88" width="760" height="760" rx="176" />
+    </clipPath>
+  </defs>
+
+  <!-- Main obsidian rounded squircle -->
+  <rect x="88" y="88" width="760" height="760" rx="176" fill="url(#squircleBg)" stroke="#344150" stroke-width="16" />
+
+  <!-- Subtle amber dot glow -->
+  <circle cx="448" cy="448" r="140" fill="url(#dotGlow)" />
+
+  <!-- Exeki curly braces shifted slightly up-left so badge never clips them -->
+  <path d="M400 250h-36c-54 0-72 34-72 90v54c0 28-18 46-54 54 36 8 54 26 54 54v54c0 56 18 90 72 90h36"
+        fill="none" stroke="#8bd3d2" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M496 250h36c54 0 72 34 72 90v54c0 28 18 46 54 54-36 8-54 26-54 54v54c0 56-18 90-72 90h-36"
+        fill="none" stroke="#8bd3d2" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Warm amber center dot -->
+  <circle cx="448" cy="448" r="28" fill="#d8b77c" />
+
+  <!-- Dark separation ring clipped inside the squircle so outer background stays transparent -->
+  <circle cx="752" cy="752" r="218" fill="#0b0e13" clip-path="url(#squircleClip)" />
+
+  <!-- Bottom-right teal install badge -->
+  <circle cx="752" cy="752" r="186" fill="#8bd3d2" />
+  <path d="M752 664v118m-52-48l52 52 52-52M690 820h124"
+        fill="none" stroke="#0b1517" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

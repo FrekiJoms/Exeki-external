@@ -198,6 +198,18 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   `.github/workflows/windows.yml` on CI.
 - Status: implemented, awaiting CI build.
 
+### D-015 — Custom multi-resolution installer icon
+- Issue: Custom installer (`installer/src-tauri/icons/`) and fallback NSIS
+  setup reused the main app icon without a setup badge.
+- Decision: Designed a transparent-background Exeki Setup icon (`installer-icon.svg`:
+  obsidian squircle, teal `{·}` mark with warm amber center dot, and
+  bottom-right teal install-arrow badge), rendered `32/128/256/512` PNGs
+  and a 7-frame (`16..256`) `icon.ico` into `installer/src-tauri/icons/`,
+  and wired `src-tauri/icons/installer.ico` into `bundle.windows.nsis.installerIcon`.
+- Validation: Visually inspected `128x128@2x.png` and `32x32.png` and
+  verified all 7 PNG frames in both `.ico` files plus `tauri.conf.json` parsing.
+- Status: resolved.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
