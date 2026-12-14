@@ -1304,3 +1304,36 @@ compile-enter emit before compile_chunk. Next run splits the
 window: death before wait-copy done => shadow-table lookup in
 the copy block; between compile enter and compile ok =>
 compiler/encoder.
+
+### 8.30 First ready; chunk dies on PREPVARARGS (unmapped) at scheduler resume
+
+Run on 4c3e7d0 (build Dec 14 2026 13:13:30, pid 20140): wait-copy
+and compile passed instantly, load ok, invoke-call ->
+invoke-returned status=0 -> ready (first ready in project
+history). But l_alive/l_pump entry markers have never fired
+(0 in the whole log): task.spawn queued the coroutine without
+resuming it during pcall, and at scheduler resume the chunk
+died before its first host call (runtime AV logged 21:43:43 on
+the bootstrap tid in ntdll reading an exe page; process died
+~21:47). Cause: every vararg function begins with
+LOP_PREPVARARGS (Compiler.cpp:338) and main chunks are vararg;
+PREPVARARGS was not in the encoder map, so its stored byte was
+the upstream index -> wrong client handler. Handler
+identification from the dump: stored161 reads byte[ci->p+4],
+computes (top-func)/16 - byte4 - 1 with inlined growstack --
+PREPVARARGS semantics. Client precall also reads proto+4 as
+the nil-fill/fixed-arg count and proto+5 as the is_vararg gate,
+while vendored headers write is_vararg@+4 / numparams@+5
+(8.11 census guess), so header bytes are swapped for
+client-executed protos.
+
+Changes (this commit):
+- Encoder map += LOP_PREPVARARGS -> 161.
+- client_swap_proto_header() in luau_host swaps proto bytes
+  +4/+5 recursively after luau_load (pump chunk and user
+  chunks). Vendored execution never runs these protos
+  (luau_execute forwards to the client), so this is safe.
+
+Verification: NOT built locally; CI first. Falsification test:
+next attach must show entered l_alive within seconds of ready
+(scheduler resume), then l_pump on first script run.

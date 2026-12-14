@@ -344,6 +344,7 @@ public:
             case LOP_GETTABLEKS: stored = 126; break;
             case LOP_LOADKX: stored = 250; break;
             case LOP_NEWCLOSURE: stored = 95; break;
+            case LOP_PREPVARARGS: stored = 161; break;
             default: break;
             }
             data[index] = (data[index] & ~0xFFu) | stored;
@@ -644,6 +645,25 @@ bool pointer_in_client_image(uint64_t p) {
 //  3. raw member TValue pushed directly (bypasses hash bucket, pointer
 //     identity, chain and metatable handling on the client table).
 // Failure reports exactly which phase/lookups saw what (probe=...).
+// S8.30: client precall/PREPVARARGS read Proto+4 as the fixed-arg
+// count (nil-fill width and vararg computation) and Proto+5 as the
+// is_vararg gate, while vendored headers write is_vararg@+4 and
+// numparams@+5 (census guess, section 8.11). Swap the two bytes on
+// every proto of a client-executed chunk after luau_load. Vendored
+// execution never runs these protos (luau_execute forwards to the
+// client), so the swap cannot disturb the vendored side.
+void client_swap_proto_header(Proto* proto) {
+    if (!proto) return;
+    uint8_t* bytes = reinterpret_cast<uint8_t*>(proto);
+    const uint8_t is_vararg = bytes[4];
+    const uint8_t numparams = bytes[5];
+    bytes[4] = numparams;
+    bytes[5] = is_vararg;
+    for (int i = 0; i < proto->sizep; ++i) {
+        client_swap_proto_header(proto->p[i]);
+    }
+}
+
 bool schedule_closure(lua_State* T, const char* field, std::string& error) {
     const int base = lua_gettop(T);
     bool have_function = false;
@@ -2199,6 +2219,7 @@ int l_pump(lua_State* L) {
             fail_run(state, "error", "Luau produced an invalid closure.");
             return 0;
         }
+        client_swap_proto_header(closure->l.p);
         set_proto_capabilities(closure->l.p);
 
         std::string schedule_error;
@@ -2421,6 +2442,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
         error = "Luau produced an invalid scheduler closure.";
         return false;
     }
+    client_swap_proto_header(closure->l.p);
     set_proto_capabilities(closure->l.p);
 
     // Post-load task/spawn state (plan item 1): after luau_load interned
