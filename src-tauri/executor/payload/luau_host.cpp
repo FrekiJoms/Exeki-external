@@ -2188,13 +2188,17 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // VC++ EH (0xE06D7363) and thread-exit (0x406D1388) exceptions are
-    // routine process noise; logging them also disarmed the recorder
-    // for a later real fault. Only hardware faults disarm + log.
+    // routine process noise and are not logged. Hardware faults ARE
+    // logged but no longer disarm the recorder: the old one-shot
+    // disarm let an unrelated first fault (e.g. run2's setglobals
+    // line) consume the only log slot and silently lose the real
+    // fatal spawn crash. Every hardware fault while armed is recorded
+    // with pid + wall-clock time so lines can be attributed across
+    // back-to-back attaches. See log §8.24.
     const unsigned long code = static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode);
     if (code == 0xE06D7363ul || code == 0x406D1388ul) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    g_pump_fault_active = false;
     // For AVs, ExceptionInformation[1] is the faulting address -- the
     // difference between a null/garbage deref (small/wild address) and
     // an instruction-fetch fault. RIP alone could not distinguish them
@@ -2205,11 +2209,14 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
         fault_addr = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
     }
     char rip_bytes[40] = {};
+    uint64_t rip_alloc_base = 0;
     {
         const uint64_t rip = info->ContextRecord->Rip;
         MEMORY_BASIC_INFORMATION mbi{};
-        if (rip && VirtualQuery(reinterpret_cast<LPCVOID>(rip), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        if (rip && VirtualQuery(reinterpret_cast<LPCVOID>(rip), &mbi, sizeof(mbi))) {
+            rip_alloc_base = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+        }
+        if (rip && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
             const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rip);
             for (int i = 0; i < 16; ++i) {
                 std::snprintf(rip_bytes + i * 2, 3, "%02x", bytes[i]);
@@ -2223,14 +2230,21 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     } else {
         std::snprintf(path, sizeof(path), "C:\\Windows\\Temp\\exeki-fault.log");
     }
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
     if (FILE* file = std::fopen(path, "a")) {
-        std::fprintf(file, "pump-fault stage=%s code=0x%08lX rip=0x%llX rsp=0x%llX tid=%lu fault_addr=0x%llX rip_bytes=%s\n",
+        std::fprintf(file, "pump-fault pid=%lu time=%02d:%02d:%02d stage=%s code=0x%08lX rip=0x%llX rsp=0x%llX tid=%lu fault_addr=0x%llX alloc=0x%llX rip_bytes=%s\n",
+                     static_cast<unsigned long>(GetCurrentProcessId()),
+                     static_cast<int>(now.wHour),
+                     static_cast<int>(now.wMinute),
+                     static_cast<int>(now.wSecond),
                      g_pump_stage ? g_pump_stage : "?",
                      static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
                      static_cast<unsigned long long>(info->ContextRecord->Rip),
                      static_cast<unsigned long long>(info->ContextRecord->Rsp),
                      static_cast<unsigned long>(GetCurrentThreadId()),
                      static_cast<unsigned long long>(fault_addr),
+                     static_cast<unsigned long long>(rip_alloc_base),
                      rip_bytes[0] ? rip_bytes : "none");
         std::fclose(file);
     }

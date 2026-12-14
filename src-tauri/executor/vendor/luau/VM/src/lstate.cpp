@@ -29,6 +29,9 @@ static void stack_init(lua_State* L1, lua_State* L)
 {
     // initialize CallInfo array
     L1->base_ci = luaM_newarray(L, BASIC_CI_SIZE, CallInfo, L1->memcat);
+    // Client code may read our ci array (precall on the pump thread);
+    // every slot must start zeroed, never heap garbage. See log §8.24.
+    memset(L1->base_ci, 0, sizeof(CallInfo) * BASIC_CI_SIZE);
     L1->ci = L1->base_ci;
     L1->size_ci = BASIC_CI_SIZE;
     L1->end_ci = L1->base_ci + L1->size_ci - 1;
@@ -45,6 +48,10 @@ static void stack_init(lua_State* L1, lua_State* L)
     setnilvalue(L1->top++); // `function' entry for this `ci'
     L1->base = L1->ci->base = L1->top;
     L1->ci->top = L1->top + LUA_MINSTACK;
+    L1->ci->p = NULL;
+    L1->ci->savedpc = NULL;
+    L1->ci->nresults = -1;
+    L1->ci->flags = LUA_CALLINFO_RETURN;
 }
 
 static void freestack(lua_State* L, lua_State* L1)

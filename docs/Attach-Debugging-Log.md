@@ -1085,3 +1085,46 @@ CI qwords distinguish savedpc/p/packed among the three zero
 slots. Port `CallInfo` in `lstate.h` once those roles are named;
 do not guess savedpc/p order blind — Lua-frame execution
 (pump chunk under the client VM) consumes both.
+
+### 8.24 Client precall disassembly settles CallInfo; ported + fault recorder hardened
+
+Crash code located by scanning the running client's memory
+(pattern `0fb6400341884504488b81d0000000` is absent from every
+on-disk binary; it lives in runtime-decrypted pages at client
+RVA 0x244D887). Disassembly of client `luaD_precall` there writes
+CallInfo fields directly: **client = [base@+0x00, p@+0x08,
+func@+0x10, top@+0x18, savedpc@+0x20, nresults@+0x28,
+flags@+0x2C]** vs vendored [p, func, top, base, savedpc, ...] --
+a rotation of the first four slots. This fully explains the
+spawn crash chain: client precall read our ci slot0 (unwritten
+`p`, heap tt-word garbage such as 0x700000000) as `base`, derived
+a garbage closure pointer from tt-words, and faulted at
+`movzx [rax+3]` (fault_addr 0x700000003). Also confirmed from the
+same disassembly: client lua_State ci@+0x30 / end_ci@+0x48 /
+base_ci@+0x50 (already ported), CallInfo stride 0x30, and
+TValue tag in the high dword of the second qword (tt@+12; the
+vendored TValue with LUA_EXTRA_SIZE=1 already matches, as does
+Closure.isC@+3 -- CallInfo was the only permuted struct).
+
+Changes (this commit):
+- `lstate.h`: CallInfo reordered to client field order with
+  offsetof static_asserts. All VM code accesses fields by name,
+  so this fixes every vendored writer/reader against client
+  readers at once. No raw-offset CallInfo accesses exist outside
+  the census dumps.
+- `lstate.cpp` stack_init: base_ci array memset to zero and the
+  first ci fully initialized (p/savedpc NULL, nresults=-1,
+  flags=LUA_CALLINFO_RETURN), so client code can never read heap
+  garbage from an unwritten slot again.
+- `luau_host.cpp` fault handler: removed the one-shot disarm
+  (`g_pump_fault_active = false` after first log) that let an
+  unrelated fault consume the only log slot and hide the real
+  fatal crash (run2). Handler now logs every hardware fault
+  while armed, with pid, wall-clock time, and RIP allocation
+  base added to each line.
+
+Verification: NOT built locally (no MSVC/CMake on this machine);
+CI (windows.yml) is the first real build. Live re-attach pending:
+expect spawn to complete -> `ready` -> script output. If a fault
+still occurs, its line now carries pid/time/alloc so the owning
+attach and code region are identifiable without guessing.

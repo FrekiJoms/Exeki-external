@@ -63,10 +63,18 @@ typedef struct stringtable
 // clang-format off
 typedef struct CallInfo
 {
-    Proto* p; // 0x00
-    StkId func; // 0x08
-    StkId top; // 0x10
-    StkId base; // 0x18
+    // 0.750 client order, read from client luaD_precall disassembly
+    // (in-memory at RVA 0x244D887): it stores [base@+0x00, p@+0x08,
+    // func@+0x10, top@+0x18, savedpc@+0x20, nresults@+0x28, flags@+0x2C].
+    // Upstream Luau order rotates the first four fields; the client
+    // read our vendored-written ci through its own layout, took the
+    // unwritten `p` slot as `base`, and crashed in precall. All VM
+    // code accesses fields by name, so matching the client order
+    // here fixes every reader/writer at once. See log §8.24.
+    StkId base; // 0x00
+    Proto* p; // 0x08
+    StkId func; // 0x10
+    StkId top; // 0x18
     union
     {
         const Instruction* savedpc; // 0x20
@@ -76,6 +84,13 @@ typedef struct CallInfo
     unsigned int flags; // 0x2C
 } CallInfo;
 // clang-format on
+static_assert(offsetof(CallInfo, base) == 0x00, "CallInfo::base offset (0.750 client)");
+static_assert(offsetof(CallInfo, p) == 0x08, "CallInfo::p offset (0.750 client)");
+static_assert(offsetof(CallInfo, func) == 0x10, "CallInfo::func offset (0.750 client)");
+static_assert(offsetof(CallInfo, top) == 0x18, "CallInfo::top offset (0.750 client)");
+static_assert(offsetof(CallInfo, nresults) == 0x28, "CallInfo::nresults offset (0.750 client; pins savedpc union span)");
+static_assert(offsetof(CallInfo, flags) == 0x2C, "CallInfo::flags offset (0.750 client)");
+static_assert(sizeof(CallInfo) == 0x30, "CallInfo size (0.750 client)");
 
 #define LUA_CALLINFO_RETURN (1 << 0) // should the interpreter return after returning from this callinfo? first frame must have this set
 #define LUA_CALLINFO_HANDLE (1 << 1) // should the error thrown during execution get handled by continuation from this callinfo? func must be C
