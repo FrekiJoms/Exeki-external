@@ -1279,3 +1279,28 @@ expect invoke-call -> entered l_alive -> entered l_pump ->
 invoke-returned -> ready. If GETGLOBAL/CALL/JUMPBACK ids are
 wrong, death stays before l_alive and the map gets corrected
 handler-by-handler from full-window reads.
+
+### 8.29 Silent death in wait-copy/compile window on encoder-map build
+
+Run on a117b18 (build Dec 14 2026 11:59:06, Roblox pid 15300,
+21:02:27, pump tid 13820): reached task probe (build stamp
+printed), then the pump thread vanished and the process died
+within minutes with no VEH fault line, no compile-ok emit, no
+ready/error emit. Death bounded by source to the window
+between the probe emit and the compile-ok emit, which contains
+exactly two new elements vs the previous build: the
+__exeki_wait copy block (getglobal/getfield/setglobal on the
+shadow-bound T) and compile_chunk with the hardcoded-map
+RuntimeEncoder. External thread sampling confirmed tid 13820
+gone while pid 15300 briefly lingered with a single thread;
+no dispatchable exception was logged, so termination was again
+non-VEH-visible or external. Earlier post-sandbox stalls
+(pids 13564/20424, thread alive, no progress) are a related
+but distinct signature and remain unexplained.
+
+Changes (this commit, instrumentation only): stage=waitcopy
+plus enter/done emits around the wait-copy block and a
+compile-enter emit before compile_chunk. Next run splits the
+window: death before wait-copy done => shadow-table lookup in
+the copy block; between compile enter and compile ok =>
+compiler/encoder.

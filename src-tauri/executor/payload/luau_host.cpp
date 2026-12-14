@@ -2382,6 +2382,9 @@ bool schedule_pump(lua_State* L, std::string& error) {
                  " build=" __DATE__ " " __TIME__);
     }
 
+    // S8.29 boundary markers: pid 15300 died silently in this window.
+    g_pump_stage = "waitcopy";
+    emit("status", "", "initializing: task wait-copy enter");
     // Copy client task.wait into T globals as __exeki_wait (S8.28):
     // the shadow probe above bound the client task table on T.
     lua_getglobal(T, "task");
@@ -2394,8 +2397,10 @@ bool schedule_pump(lua_State* L, std::string& error) {
         }
     }
     lua_pop(T, 1);
+    emit("status", "", "initializing: task wait-copy done");
 
     g_pump_stage = "compile";
+    emit("status", "", "initializing: pump step compile enter");
     const std::string bytecode = compile_chunk(pump_source);
     g_pump_stage = "load";
     emit("status", "", "initializing: pump step compile ok");
