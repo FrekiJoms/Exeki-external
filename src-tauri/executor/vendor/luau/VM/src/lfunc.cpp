@@ -6,6 +6,8 @@
 #include "lmem.h"
 #include "lgc.h"
 
+#include <string.h>
+
 LUAU_FASTFLAG(LuauClosureUsageCounter)
 LUAU_FASTINTVARIABLE(LuauInlineHitsThreshold, 3)
 
@@ -13,6 +15,11 @@ Proto* luaF_newproto(lua_State* L)
 {
     Proto* f = luaM_newgco(L, Proto, sizeof(Proto), L->activememcat);
 
+    // Zero the whole object first: the allocator does not zero, and
+    // the client reads some Proto slots as full qwords (precall
+    // walks [proto+0xD0] as a pointer), so even implicit padding
+    // dwords must not carry heap garbage. See log S8.26.
+    memset(f, 0, sizeof(Proto));
     luaC_init(L, f, LUA_TPROTO);
 
     f->nups = 0;

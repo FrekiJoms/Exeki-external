@@ -1171,3 +1171,32 @@ real build. Live re-attach pending on the same Roblox instance
 completes, expect spawn -> ready -> the pump chunk executing
 under the client VM; any next fault will be logged with
 pid/time/alloc and read directly from the logs.
+
+### 8.26 Proto+0xD0 high-dword padding garbage (partial zeroing insufficient)
+
+Run on 7d38ee2 (build Dec 14 2026 08:09:28, Roblox pid 14176,
+16:18:44, pump tid 14380): same precall-loop fault, but
+fault_addr now 0x21D00000003 -- rax = 0x21D00000000, i.e. the
+low dword at proto+0xD0 is clean zero (the S8.25 execcount=0
+assignment worked) and the HIGH dword is heap garbage 0x21D.
+The vendored Proto declares `int execcount` at +0xD0 with
+implicit padding to cost@+0xD8; that padding dword (+0xD4) was
+never written by anyone and the client reads the full qword as
+a pointer. In the c44f529 build both dwords were garbage
+(0x3FCDD9FAD5); each partial fix strips one half, which is
+itself the confirmation that [proto+0xD0] is the faulting
+field and must be a clean NULL qword.
+
+Changes (this commit): luaF_newproto memsets the entire Proto
+to zero immediately after allocation (before luaC_init sets
+the header), covering every implicit padding slot, not just
+named fields. The explicit tail assignments from S8.25 remain
+as documentation.
+
+Verification: NOT built locally; CI first. Live re-attach
+pending. Separately observed live: pid 13564 run (same build)
+stalled after "pump step sandbox ok" for minutes with no
+fault logged and no progress -- unresolved, possibly an
+instance-dependent task-probe scan hang; not the precall crash
+(no fault line, process alive). Revisit only if it reproduces
+on the fixed build.
