@@ -1411,6 +1411,32 @@ markers on pid 16804), so PREPVARARGS bypass works; death is
 downstream in client GC-object insertion, not opcode dispatch
 fail-fast (first VEH-visible fault in the spawn window).
 
+### 8.34 Root cause: vendored freepages writes zero client GC sentinel during luau_load
+
+Second sample (2169fad gdump build, pid 21440, build 16:23:56):
+identical AV at RVA 0x24896DA after invoke-call. gdump sequence
+is decisive: q98 = g+0x80 (sentinel self-link) at start/newthread/
+anchor/sandbox/setglobals, then q88/q90=q98 overwritten
+(q98=0) at loadok. The window is vendored luau_load. Root
+cause in source: vendored newblock() always allocates fresh
+pages and writes g->freepages[sizeClass] (vendored offset
+0x88+class*8); class 2 lands on client global+0x98 (sentinel
+next), and page-exhaustion writes page->next=NULL. Client
+global+0x80 is an embedded GC sentinel (prev@+0x90, next@+0x98,
+healthy self-linked per gdump start). Fix (this commit):
+lmem.cpp keeps freepages/allpages lists in payload-owned dummy
+storage (g_freepages_dummy/g_allpages_dummy); the allocator
+never reuses freepages (fresh-page strategy already in place),
+so no behavior change except removing writes through wrong
+client offsets. freegcopages@0x1F0/allgcopages@0x330 untouched
+(client-congruent per crash-code pools). Falsification test:
+next attach must show q98=g+0x80 at loadok/preinvoke and no
+0x24896DA fault; if the crash moves downstream, sentinel
+corruption is cured and the next defect is separate.
+UNVERIFIED remainder: vendored uvhead offset (0x1C8 vs client
+sentinel +0x80) matters only if vendored code creates/closes
+upvalues -- currently only client VM executes.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

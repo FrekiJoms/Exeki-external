@@ -223,6 +223,18 @@ struct lua_Page
 
 static_assert(offsetof(lua_Page, data) % 16 == 0, "data must be 16 byte aligned to provide properly aligned allocation of userdata objects");
 
+// 0.750 (S8.34): vendored g->freepages@0x88 / g->allpages@0x80 overlap the
+// client global_State's embedded GC sentinel at +0x80 (prev@+0x90,
+// next@+0x98; healthy values self-linked, gdump-confirmed). Allocator
+// freepages writes during luau_load zeroed the sentinel next pointer,
+// causing a client AV at RVA 0x24896DA on first UpVal creation after
+// invoke-call (pids 16804/21440). The vendored allocator never reuses
+// freepages (always fresh pages in newblock/newgcoblock), so keep the
+// free/page lists in payload-owned dummy storage instead of the client
+// global_State. See docs/Attach-Debugging-Log.md S8.34.
+static lua_Page* g_freepages_dummy[LUA_SIZECLASSES];
+static lua_Page* g_allpages_dummy;
+
 l_noret luaM_toobig(lua_State* L)
 {
     luaG_runerror(L, "memory allocation error: block too big");
@@ -332,7 +344,7 @@ static void* newblock(lua_State* L, int sizeClass)
 
     // slow path: no page in the freelist, allocate a new one
     if (!page)
-        page = newclasspage(L, g->freepages, debugpageset(&g->allpages), sizeClass, true);
+        page = newclasspage(L, g_freepages_dummy, debugpageset(&g_allpages_dummy), sizeClass, true);
 
     LUAU_ASSERT(!page->prev);
     LUAU_ASSERT(page->freeList || page->freeNext >= 0);
@@ -363,7 +375,7 @@ static void* newblock(lua_State* L, int sizeClass)
     // if we allocate the last block out of a page, we need to remove it from free list
     if (!page->freeList && page->freeNext < 0)
     {
-        g->freepages[sizeClass] = page->next;
+        g_freepages_dummy[sizeClass] = page->next;
         if (page->next)
             page->next->prev = NULL;
         page->next = NULL;
@@ -438,10 +450,10 @@ static void freeblock(lua_State* L, int sizeClass, void* block)
         LUAU_ASSERT(!page->prev);
         LUAU_ASSERT(!page->next);
 
-        page->next = g->freepages[sizeClass];
+        page->next = g_freepages_dummy[sizeClass];
         if (page->next)
             page->next->prev = page;
-        g->freepages[sizeClass] = page;
+        g_freepages_dummy[sizeClass] = page;
     }
 
     // add the block to the free list inside the page
@@ -454,7 +466,7 @@ static void freeblock(lua_State* L, int sizeClass, void* block)
 
     // if it's the last block in the page, we don't need the page
     if (page->busyBlocks == 0)
-        freeclasspage(L, g->freepages, debugpageset(&g->allpages), page, sizeClass);
+        freeclasspage(L, g_freepages_dummy, debugpageset(&g_allpages_dummy), page, sizeClass);
 }
 
 static void freegcoblock(lua_State* L, int sizeClass, void* block, lua_Page* page)
