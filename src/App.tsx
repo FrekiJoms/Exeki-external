@@ -21,6 +21,7 @@ import { EMPTY_CURSOR, EditorPane } from "./components/EditorPane";
 import { Explorer } from "./components/Explorer";
 import { OutputPanel } from "./components/OutputPanel";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { ScriptLibrary } from "./components/ScriptLibrary";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { StatusBar, type RunTone } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
@@ -36,6 +37,7 @@ import {
   timestamp,
 } from "./lib/format";
 import { runtimeCopy, runtimeMode } from "./lib/runtimeCopy";
+import { libraryFileName } from "./lib/scriptblox";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "./lib/settings";
 import type {
   AttachStatus,
@@ -43,12 +45,14 @@ import type {
   ConfirmState,
   CursorInfo,
   FileTab,
+  LibraryScript,
   OutputLine,
   PaletteItem,
   PaletteMode,
   RobloxProcess,
   RuntimeEventPayload,
   Settings,
+  SidebarView,
   Toast,
   ToastAction,
   ToastSeverity,
@@ -121,9 +125,17 @@ export default function App() {
   const [cursor, setCursor] = useState<CursorInfo>(EMPTY_CURSOR);
   const [reveal, setReveal] = useState<{ tabId: string; line: number; nonce: number } | null>(null);
 
-  const [explorerOpen, setExplorerOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth > 900 : true,
+  const [sidebarView, setSidebarView] = useState<SidebarView | null>(() =>
+    typeof window !== "undefined" && window.innerWidth > 900 ? "explorer" : null,
   );
+  const sidebarOpen = sidebarView !== null;
+  const toggleExplorer = useCallback(() => {
+    setSidebarView((view) => (view === "explorer" ? null : "explorer"));
+  }, []);
+  const toggleLibrary = useCallback(() => {
+    setSidebarView((view) => (view === "library" ? null : "library"));
+  }, []);
+  const closeSidebar = useCallback(() => setSidebarView(null), []);
   const [outputOpen, setOutputOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerHeight > 540 : true,
   );
@@ -580,7 +592,7 @@ export default function App() {
       setRecentWorkspaces((current) =>
         [selected, ...current.filter((item) => item !== selected)].slice(0, 8),
       );
-      setExplorerOpen(true);
+      setSidebarView("explorer");
       await refreshTree(selected);
       notify(`Opened workspace ${baseName(selected)}.`, "success");
     } catch (error) {
@@ -597,7 +609,7 @@ export default function App() {
         setRecentWorkspaces((current) =>
           [selected, ...current.filter((item) => item !== selected)].slice(0, 8),
         );
-        setExplorerOpen(true);
+        setSidebarView("explorer");
         await refreshTree(selected);
         notify(`Opened workspace ${baseName(selected)}.`, "success");
       } catch (error) {
@@ -1020,6 +1032,42 @@ export default function App() {
     openAttachDialog,
   ]);
 
+  const openLibraryScript = useCallback(
+    (script: LibraryScript, executeNow: boolean) => {
+      const id = `library:${script.id}`;
+      let tab = tabsRef.current.find((item) => item.id === id);
+      if (!tab) {
+        tab = {
+          id,
+          path: null,
+          name: libraryFileName(script),
+          content: script.script,
+          saved: script.script,
+          dirty: false,
+        };
+        const nextTabs = [...tabsRef.current, tab];
+        tabsRef.current = nextTabs;
+        setTabs(nextTabs);
+      }
+      // Pre-sync refs so runActive (which reads activeTabRef) sees the new
+      // tab in this same tick; the render-time ref sync keeps them equal after.
+      activeTabRef.current = tab;
+      setActiveTabId(tab.id);
+      notify(`Opened "${script.title}" from ScriptBlox.`, "success");
+
+      if (!executeNow) return;
+      if (!desktop || attachStatus?.state !== "ready") {
+        notify("Attach Roblox first, then press Ctrl+Enter to execute.", "warning", {
+          label: "Attach Roblox",
+          run: openAttachDialog,
+        });
+        return;
+      }
+      void runActive();
+    },
+    [attachStatus, desktop, notify, openAttachDialog, runActive],
+  );
+
   const stopRun = useCallback(async () => {
     if (!desktop || !runIdRef.current) return;
     try {
@@ -1154,6 +1202,7 @@ export default function App() {
   const shortcutHandlersRef = useRef({
     openCommandPalette,
     openQuickOpen,
+    toggleLibrary,
     newTab,
     saveActive,
     saveActiveAs,
@@ -1167,6 +1216,7 @@ export default function App() {
   shortcutHandlersRef.current = {
     openCommandPalette,
     openQuickOpen,
+    toggleLibrary,
     newTab,
     saveActive,
     saveActiveAs,
@@ -1224,7 +1274,10 @@ export default function App() {
         shortcutHandlersRef.current.reopenClosedTab();
       } else if (key === "b") {
         event.preventDefault();
-        setExplorerOpen((value) => !value);
+        setSidebarView((view) => (view === "explorer" ? null : "explorer"));
+      } else if (key === "l" && event.shiftKey) {
+        event.preventDefault();
+        shortcutHandlersRef.current.toggleLibrary();
       } else if (key === "j") {
         event.preventDefault();
         setOutputOpen((value) => !value);
@@ -1327,9 +1380,16 @@ export default function App() {
       },
       {
         id: "cmd:toggle-explorer",
-        label: explorerOpen ? "Hide explorer" : "Show explorer",
+        label: sidebarView === "explorer" ? "Hide explorer" : "Show explorer",
         shortcut: "Ctrl+B",
-        action: () => setExplorerOpen((value) => !value),
+        action: toggleExplorer,
+      },
+      {
+        id: "cmd:toggle-library",
+        label: sidebarView === "library" ? "Hide script library" : "Show script library (ScriptBlox)",
+        description: "Search scripts by game or PlaceId",
+        shortcut: "Ctrl+Shift+L",
+        action: toggleLibrary,
       },
       {
         id: "cmd:toggle-output",
@@ -1371,7 +1431,9 @@ export default function App() {
     copy.runLabel,
     running,
     runDisabledReason,
-    explorerOpen,
+    sidebarView,
+    toggleExplorer,
+    toggleLibrary,
     outputOpen,
     openAttachDialog,
     runActive,
@@ -1421,36 +1483,49 @@ export default function App() {
 
       <div className="workspace-body">
         <ActivityRail
-          explorerOpen={explorerOpen}
-          onToggleExplorer={() => setExplorerOpen((value) => !value)}
+          explorerOpen={sidebarView === "explorer"}
+          libraryOpen={sidebarView === "library"}
+          onToggleExplorer={toggleExplorer}
+          onToggleLibrary={toggleLibrary}
           onQuickOpen={openQuickOpen}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenAbout={() => setAboutOpen(true)}
         />
 
-        <div className="main-grid" data-explorer={explorerOpen} style={gridStyle}>
-          {explorerOpen ? (
+        <div className="main-grid" data-explorer={sidebarOpen} style={gridStyle}>
+          {sidebarOpen ? (
             <>
               <button
                 type="button"
                 className="explorer-scrim"
-                aria-label="Close explorer"
-                onClick={() => setExplorerOpen(false)}
+                aria-label="Close sidebar"
+                onClick={closeSidebar}
               />
-              <aside className="explorer-pane" aria-label="Explorer">
-                <Explorer
-                  workspace={workspace}
-                  files={files}
-                  loading={filesLoading}
-                  error={filesError}
-                  activePath={activeTab?.path ?? null}
-                  recentWorkspaces={recentWorkspaces}
-                  onOpenWorkspace={() => void openWorkspace()}
-                  onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
-                  onOpenFile={(path) => void openFile(path)}
-                  onRefresh={() => void refreshTree()}
-                  onCollapse={() => setExplorerOpen(false)}
-                />
+              <aside className="explorer-pane" aria-label={sidebarView === "library" ? "Script library" : "Explorer"}>
+                {sidebarView === "library" ? (
+                  <ScriptLibrary
+                    canExecute={mode === "ready"}
+                    running={running}
+                    onClose={closeSidebar}
+                    onOpenScript={(script) => openLibraryScript(script, false)}
+                    onExecuteScript={(script) => openLibraryScript(script, true)}
+                    onNotify={notify}
+                  />
+                ) : (
+                  <Explorer
+                    workspace={workspace}
+                    files={files}
+                    loading={filesLoading}
+                    error={filesError}
+                    activePath={activeTab?.path ?? null}
+                    recentWorkspaces={recentWorkspaces}
+                    onOpenWorkspace={() => void openWorkspace()}
+                    onOpenRecentWorkspace={(path) => void openRecentWorkspace(path)}
+                    onOpenFile={(path) => void openFile(path)}
+                    onRefresh={() => void refreshTree()}
+                    onCollapse={closeSidebar}
+                  />
+                )}
               </aside>
               <ResizeHandle
                 orientation="vertical"

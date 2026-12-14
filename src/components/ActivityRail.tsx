@@ -1,8 +1,10 @@
-import { CircleHelp, PanelLeft, Search, Settings2 } from "lucide-react";
+import { CircleHelp, Library, PanelLeft, Search, Settings2 } from "lucide-react";
 
 type ActivityRailProps = {
   explorerOpen: boolean;
+  libraryOpen: boolean;
   onToggleExplorer: () => void;
+  onToggleLibrary: () => void;
   onQuickOpen: () => void;
   onOpenSettings: () => void;
   onOpenAbout: () => void;
@@ -10,7 +12,9 @@ type ActivityRailProps = {
 
 export function ActivityRail({
   explorerOpen,
+  libraryOpen,
   onToggleExplorer,
+  onToggleLibrary,
   onQuickOpen,
   onOpenSettings,
   onOpenAbout,
@@ -27,6 +31,17 @@ export function ActivityRail({
       >
         <PanelLeft size={18} />
         {explorerOpen ? <span className="rail-indicator" aria-hidden="true" /> : null}
+      </button>
+      <button
+        type="button"
+        className="rail-item"
+        aria-label="Toggle script library"
+        title="Script library (Ctrl+Shift+L)"
+        aria-pressed={libraryOpen}
+        onClick={onToggleLibrary}
+      >
+        <Library size={18} />
+        {libraryOpen ? <span className="rail-indicator" aria-hidden="true" /> : null}
       </button>
       <button
         type="button"

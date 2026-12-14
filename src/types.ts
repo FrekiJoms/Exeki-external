@@ -109,3 +109,46 @@ export type ClosedTab = {
   tab: FileTab;
   content: string;
 };
+
+/* ---------------------------------------------------------------- script library (ScriptBlox) */
+
+export type SidebarView = "explorer" | "library";
+
+export type LibrarySortBy = "views" | "likeCount" | "createdAt" | "updatedAt";
+
+export type LibraryFilters = {
+  freeOnly: boolean;
+  verifiedOnly: boolean;
+  universalOnly: boolean;
+  hidePatched: boolean;
+  hideKeySystem: boolean;
+  sortBy: LibrarySortBy;
+};
+
+export type LibraryScript = {
+  id: string;
+  title: string;
+  slug: string;
+  gameName: string;
+  gamePlaceId: number | null;
+  gameImageUrl: string | null;
+  imageUrl: string | null;
+  /** Runnable Luau (usually a loadstring). Never empty: falls back to the raw loadstring URL. */
+  script: string;
+  verified: boolean;
+  hasKey: boolean;
+  keyless: boolean;
+  isUniversal: boolean;
+  isPatched: boolean;
+  scriptType: string;
+  views: number;
+  executes: number;
+  likeCount: number;
+  createdAt: string;
+};
+
+export type LibraryPage = {
+  scripts: LibraryScript[];
+  page: number;
+  totalPages: number;
+};

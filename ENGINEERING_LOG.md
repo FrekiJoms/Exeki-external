@@ -173,6 +173,31 @@ this log, `RECURRING_ISSUES.md`, `PROJECT_HEALTH.md`, `NEXT_ACTIONS.md`.
   `.github/workflows/windows.yml`.
 - Status: implemented, awaiting CI build.
 
+### D-014 — Script Library panel powered by ScriptBlox (2026-12-14)
+- Issue: Exeki had no way to discover or load existing scripts for a game;
+  users had to copy scripts from websites/Discord by hand.
+- Decision: Added a Script Library sidebar panel (new ActivityRail icon
+  below Explorer, `Ctrl+Shift+L`, command-palette entry) backed by the
+  free keyless ScriptBlox public API (`/api/script/search` +
+  `/api/script/fetch`, verified live: search matches game names and
+  `placeId=` filters one exact game; CORS `*` confirmed, so the Tauri
+  webview calls it directly with no Rust/network change). Search covers
+  game/script/PlaceId with free/verified/universal/hide-patched/no-key
+  filters and sorting; clicking a card's game applies its PlaceId filter.
+  Open loads the script into a new editor tab (`library:<id>`), Execute
+  opens then runs through the existing `runActive` path (pre-syncing
+  `activeTabRef` so the new tab is seen in the same tick). Sidebar state
+  generalised from `explorerOpen: boolean` to
+  `sidebarView: "explorer" | "library" | null` (`Ctrl+B` unchanged in
+  behaviour). Panel footer shows the required "Powered by
+  ScriptBlox.com" attribution. rscripts.net was rejected (401 without a
+  key); robloxscripts.com/RoScripts kept as documented fallbacks only.
+- Validation: `npm run build` (tsc + vite) locally; ScriptBlox endpoints
+  probed live with curl (search, `placeId=2753915549` fetch, trending).
+  No Rust/tsconfig changes; native build verified via
+  `.github/workflows/windows.yml` on CI.
+- Status: implemented, awaiting CI build.
+
 ## Validation baseline
 
 - CI (GitHub Actions `windows.yml`): green on `022f7df`, `2417aac`,
