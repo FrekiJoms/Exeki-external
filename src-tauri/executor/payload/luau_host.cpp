@@ -333,19 +333,24 @@ public:
             case LOP_LOADB: stored = 169; break;
             case LOP_LOADN: stored = 164; break;
             case LOP_MOVE: stored = 24; break;
-            case LOP_GETGLOBAL: stored = 7; break;
-            case LOP_CALL: stored = 8; break;
+            // S8.35 handler-semantics corrections (live disasm + proto
+            // ground truth, Dec 15): 7=binopK, 8=FASTCALL, 95!=NEWCLOSURE,
+            // 206=LOADK (not JUMP), JUMPIF/JUMPIFNOT mirror pair was swapped.
+            case LOP_GETGLOBAL: stored = 242; break;  // wide: [242,A,0,C=cache0]+aux kidx
+            case LOP_SETGLOBAL: stored = 210; break;  // wide sibling of 242
+            case LOP_CALL: stored = 163; break;       // 1-word CALL (B=0 -> top nargs)
             case LOP_RETURN: stored = 16; break;
-            case LOP_JUMP: stored = 206; break;
+            case LOP_LOADK: stored = 206; break;
+            case LOP_JUMP: stored = 181; break;       // unconditional sD jump
             case LOP_JUMPBACK: stored = 5; break;
-            case LOP_JUMPIF: stored = 220; break;
-            case LOP_JUMPIFNOT: stored = 64; break;
+            case LOP_JUMPIF: stored = 64; break;      // jumps when truthy
+            case LOP_JUMPIFNOT: stored = 220; break;  // jumps when falsy
             case LOP_SUB: stored = 15; break;
             case LOP_MULK: stored = 25; break;
-            case LOP_DIVK: stored = 34; break;
+            case LOP_DIVK: stored = 59; break;        // div-by-K pattern confirmed
             case LOP_GETTABLEKS: stored = 126; break;
             case LOP_LOADKX: stored = 250; break;
-            case LOP_NEWCLOSURE: stored = 95; break;
+            case LOP_NEWCLOSURE: stored = 179; break; // proto-idx + closure alloc + upval loop
             case LOP_PREPVARARGS: stored = 200; break;  // S8.32: live-proto ground truth (only vararg proto starts with 200)
             default: break;
             }
@@ -2501,6 +2506,21 @@ bool schedule_pump(lua_State* L, std::string& error) {
         T->top++;
         closure = inner_cl;
         emit("status", "", "initializing: pump inner extracted");
+        // S8.35: dump inner proto opening words (client-encoded stream
+        // exactly as the client VM will execute it) for post-mortem
+        // dispatch simulation if the chunk still dies silently.
+        {
+            char pbuf[512] = {};
+            int pn = std::snprintf(pbuf, sizeof(pbuf),
+                                   "initializing: pump inner words size=%d nups=%d:",
+                                   inner->sizecode, inner->nups);
+            const int lim = inner->sizecode < 12 ? inner->sizecode : 12;
+            for (int wi = 0; wi < lim && pn > 0 && pn < (int)sizeof(pbuf); ++wi) {
+                pn += std::snprintf(pbuf + pn, sizeof(pbuf) - pn, " %08x",
+                                    (unsigned)reinterpret_cast<const uint32_t*>(inner->code)[wi]);
+            }
+            emit("status", "", pbuf);
+        }
     }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned

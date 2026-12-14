@@ -1437,6 +1437,31 @@ UNVERIFIED remainder: vendored uvhead offset (0x1C8 vs client
 sentinel +0x80) matters only if vendored code creates/closes
 upvalues -- currently only client VM executes.
 
+### 8.35 Opcode map wholesale correction from handler semantics (9 entries)
+
+Sentinel fix verified live twice (pid 11908 app, pid 21324 CLI):
+gdump loadok/preinvoke q98=g+0x80 intact, no 0x24896DA fault.
+Chunk still dies silently after invoke-call (fail-fast), before
+l_alive. Full handler classification by live disassembly
+(pid 1088) + client proto ground truth found the encoder map
+wrong in 9 entries: stored7=2-word binop-K (not GETGLOBAL),
+stored8=FASTCALL (not CALL), stored95!=NEWCLOSURE,
+stored206=LOADK (not JUMP; proto [206,A,kidx,0] with string
+consts), JUMPIF/JUMPIFNOT(64/220) mirror pair was swapped.
+Confirmed identifications: GETGLOBAL=242 (wide [242,A,0,cache]
++aux kidx32; C byte is an inline-cache index patched by the
+slow path, emit 0), SETGLOBAL=210, CALL=163 (1-word, B=0 ->
+top nargs), NEWCLOSURE=179 (B=proto index, closure alloc,
+upvalue loop tail inside handler), JUMP=181, JUMPIF=64,
+JUMPIFNOT=220, LOADK=206, DIVK=59, GETUPVAL=149, SETUPVAL=118,
+GETIMPORT=57, RETURN=16, JUMPBACK=5, SUB=15 confirmed.
+Vendored GETGLOBAL is already 2-word (getOpLength=2), so no
+stream length changes: pure byte0 remaps. Changes (this
+commit): encoder entries above; inner-proto word dump after
+extraction for post-mortem dispatch simulation. Falsification:
+next attach must reach entered l_alive (GETGLOBAL 242 + CALL
+163 + JUMPIFNOT 220 first-insn path).
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
