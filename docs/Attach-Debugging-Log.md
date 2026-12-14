@@ -1257,9 +1257,10 @@ LOADNIL 2->183, LOADB 3->169, LOADN 4->164, MOVE 6->24,
 GETGLOBAL 7->7, CALL 21->8, RETURN 22->16, JUMP 23->206,
 JUMPBACK 24->5, JUMPIF 25->220, JUMPIFNOT 26->64, SUB 34->15,
 MULK 41->25, DIVK 42->34. Also identified but not yet mapped:
-LOADKX->250, GETTABLEKS->126, NEWCLOSURE->95, DUPTABLE->215,
-GETUDATAKS-family->177, LOADNIL/LOADB/LOADN above; LOADK plain
-handler not yet isolated.
+LOADKX->250, GETTABLEKS->126, NEWCLOSURE->95 (all three also
+hardcoded in the map above); DUPTABLE->215 probable,
+GETUDATAKS-family->177; LOADK plain handler not yet isolated
+(avoided in the pump chunk by wait-with-no-argument).
 
 Changes (this commit):
 - RuntimeEncoder: hardcoded recovered mapping; profile table no

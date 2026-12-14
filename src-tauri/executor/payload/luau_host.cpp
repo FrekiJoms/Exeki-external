@@ -341,6 +341,9 @@ public:
             case LOP_SUB: stored = 15; break;
             case LOP_MULK: stored = 25; break;
             case LOP_DIVK: stored = 34; break;
+            case LOP_GETTABLEKS: stored = 126; break;
+            case LOP_LOADKX: stored = 250; break;
+            case LOP_NEWCLOSURE: stored = 95; break;
             default: break;
             }
             data[index] = (data[index] & ~0xFFu) | stored;
