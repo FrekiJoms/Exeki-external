@@ -1337,3 +1337,21 @@ Changes (this commit):
 Verification: NOT built locally; CI first. Falsification test:
 next attach must show entered l_alive within seconds of ready
 (scheduler resume), then l_pump on first script run.
+
+### 8.31 Bypass PREPVARARGS: spawn inner non-vararg pump function directly
+
+Runs on c511772 (builds 13:54:40, pids 6292/4236): both died
+silently inside lua_pcall after invoke-call, before l_alive and
+before invoke-returned, with no VEH line (fail-fast). The
+PREPVARARGS->161 identification and/or header swap did not cure
+it; stored161 may be GETVARARGS rather than PREPVARARGS.
+Instead of guessing further, bypass the prologue: pump_source
+is now return-form (return function() while...end) and
+schedule_pump extracts the inner proto (p[0], non-vararg, no
+`...` in source) host-side via luaF_newLclosure and spawns that
+closure directly. Its first instruction is GETGLOBAL
+__exeki_alive; if that marker now fires, GETGLOBAL/CALL ids are
+correct and PREPVARARGS was the blocker. User-script chunks
+(wrap_source function(...) form) still emit PREPVARARGS and
+remain blocked until its handler is identified for certain;
+pump loop itself needs no vararg handling.

@@ -24,6 +24,7 @@
 #include "lapi.h"
 #include "lobject.h"
 #include "lstate.h"
+#include "lfunc.h"
 
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/BytecodeUtils.h"
@@ -2328,10 +2329,16 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // JUMPIFNOT, JUMPBACK, RETURN. __exeki_pump is a host C function
     // with internal error handling; __exeki_wait is a copy of the
     // client task.wait function installed below (avoids GETTABLEKS).
+    // S8.31: return-form so the spawned closure is the inner
+    // non-vararg function (extracted host-side below), skipping the
+    // main chunk's PREPVARARGS prologue that dies under the client
+    // VM before the first host call.
     static const char* pump_source =
-        "while __exeki_alive() do\n"
-        "    __exeki_pump()\n"
-        "    __exeki_wait()\n"
+        "return function()\n"
+        "    while __exeki_alive() do\n"
+        "        __exeki_pump()\n"
+        "        __exeki_wait()\n"
+        "    end\n"
         "end\n";
 
     const int original_top = lua_gettop(L);
@@ -2444,6 +2451,21 @@ bool schedule_pump(lua_State* L, std::string& error) {
     }
     client_swap_proto_header(closure->l.p);
     set_proto_capabilities(closure->l.p);
+
+    // S8.31: replace the loaded main closure on T's stack with its
+    // inner non-vararg function closure, so the client VM never
+    // executes the main chunk's LOP_PREPVARARGS prologue (unmapped
+    // PREPVARARGS identification is only probable; every c511772
+    // run died silently before l_alive). The inner function's first
+    // instruction is GETGLOBAL __exeki_alive.
+    if (closure->l.p->sizep > 0 && closure->l.p->p[0]) {
+        Proto* inner = closure->l.p->p[0];
+        lua_pop(T, 1);
+        Closure* inner_cl = luaF_newLclosure(T, inner->nups, T->gt, inner);
+        setclvalue(T, T->top, inner_cl);
+        T->top++;
+        closure = inner_cl;
+    }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned
     // the chunk constants, does the pump thread still resolve the
