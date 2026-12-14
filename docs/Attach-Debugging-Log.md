@@ -1380,6 +1380,37 @@ Still unverified live: GETGLOBAL->7 / CALL->8 identifications
 if l_alive marker still never fires, GETGLOBAL is the next
 false identification to re-derive from proto byte patterns).
 
+### 8.33 First VEH-visible death in client NEWCLOSURE upvalue tail (global+0x98==0)
+
+Run on 586b196 (build 15:54:30, pid 16804): pump main sizep=1 ->
+pump inner extracted -> task invoke-call, then
+pump-fault stage=spawn code=0xC0000005 rip=exe+0x24896DA
+fault_addr=0x10 tid=17120 (scheduler thread, not warmup 18496).
+No l_alive, no invoke-returned. Disassembly of RVA 0x24896DA
+in pid 7460 (bytes match rip_bytes exactly) shows the client
+NEWCLOSURE upvalue-capture tail: per following-word, A=0 copies
+a register TValue, A=1 creates a 0x28-byte UpVal (tt=0xf),
+walks L->openupval (L+0x70) sorted by stack-slot address, then
+inserts it into a global doubly-linked list: prev=&global+0x80,
+next=[global+0x98], [oldhead+0x10]=new, [global+0x98]=new.
+Crash: rax=[global+0x98]==0, mov [rax+0x10],rbx faults at 0x10.
+So the head field was 0 when client code first created an
+UpVal after our spawn. Vendored luaE_newthread/luaC_init do
+not write global+0x98 by inspection; vendored global_State
+head layout (allpages@0x80, freepages@0x88) is upstream-guess,
+only frealloc/strt/registry/cb/mainthread are census-pinned.
+Change (this commit): dump_global_lists emits g=, f40=, q80,
+q88, q90, q98, q1f0, q330, q688 after start/newthread/anchor/
+sandbox/setglobals/loadok/preinvoke so the next run shows
+exactly which step zeroes q98 (or that it was already 0,
+which would falsify the sentinel interpretation). Healthy
+baseline scan (exeki_globalscan.py: frealloc image ptr @+0x40
++ strt size 262144 @+0x58) prepared for the next live pid.
+Note extraction now CONFIRMED engaged (sizep=1 + extracted
+markers on pid 16804), so PREPVARARGS bypass works; death is
+downstream in client GC-object insertion, not opcode dispatch
+fail-fast (first VEH-visible fault in the spawn window).
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

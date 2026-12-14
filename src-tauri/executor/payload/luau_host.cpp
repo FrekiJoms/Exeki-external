@@ -2323,6 +2323,32 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// S8.33: dump the client global_State list fields the client VM's
+// NEWCLOSURE upvalue tail inserts into ([global+0x98] head, sentinel
+// at [global+0x80]). Pid 16804 (build 586b196) AV'd at client RVA
+// 0x24896DA (mov [rax+0x10],rbx; rax=[global+0x98]==0) on a scheduler
+// thread after invoke-call. Dumping after each pump step pinpoints
+// which vendored-API step zeroes the head (if any) vs. pre-existing.
+static void dump_global_lists(const char* tag, lua_State* th) {
+    if (!th || !th->global) {
+        emit("status", "", std::string("initializing: gdump ") + tag + " noglobal");
+        return;
+    }
+    uint8_t* g = reinterpret_cast<uint8_t*>(th->global);
+    auto q = [&](int off) {
+        uint64_t v = 0;
+        std::memcpy(&v, g + off, 8);
+        return static_cast<unsigned long long>(v);
+    };
+    char buf[512] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "initializing: gdump %s g=%llx th=%llx f40=%llx q80=%llx q88=%llx q90=%llx q98=%llx q1f0=%llx q330=%llx q688=%llx",
+                  tag, static_cast<unsigned long long>(reinterpret_cast<uint64_t>(g)),
+                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(th)),
+                  q(0x40), q(0x80), q(0x88), q(0x90), q(0x98), q(0x1f0), q(0x330), q(0x688));
+    emit("status", "", buf);
+}
+
 bool schedule_pump(lua_State* L, std::string& error) {
     // S8.28: loop-only chunk spawned directly (no wrapper closure,
     // no string/error branch, no constants) so its opcode set stays
@@ -2342,6 +2368,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
         "    end\n"
         "end\n";
 
+    dump_global_lists("start", L);
     const int original_top = lua_gettop(L);
     lua_State* T = lua_newthread(L);
     if (!T) {
@@ -2349,6 +2376,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
         return false;
     }
     std::memset(reinterpret_cast<uint8_t*>(T) + 0x80, 0, 0x10);  // 0.750 reserved slots
+    dump_global_lists("newthread", T);
     g_pump_stage = "anchor";
     emit("status", "", "initializing: pump step newthread ok");
 
@@ -2360,6 +2388,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
     }
     g_pump_stage = "configure";
     emit("status", "", "initializing: pump step anchor ok");
+    dump_global_lists("anchor", T);
 
     if (!configure_extra_space(L, T, error)) {
         lua_settop(L, original_top);
@@ -2371,10 +2400,12 @@ bool schedule_pump(lua_State* L, std::string& error) {
     luaL_sandboxthread(T);
     g_pump_stage = "setglobals";
     emit("status", "", "initializing: pump step sandbox ok");
+    dump_global_lists("sandbox", T);
 
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
     set_global(T, "__exeki_alive", l_alive, nullptr);
+    dump_global_lists("setglobals", T);
 
     // Discriminator for task lookup: root API lookup, root raw content
     // scan, shadow binding result (entries copied, raw spawn member,
@@ -2443,6 +2474,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
     }
     g_pump_stage = "spawn";
     emit("status", "", "initializing: pump step load ok");
+    dump_global_lists("loadok", T);
 
     Closure* closure = clvalue(T->top - 1);
     if (!closure || !closure->l.p) {
@@ -2490,6 +2522,7 @@ bool schedule_pump(lua_State* L, std::string& error) {
                  " spawn=" + (post_load_spawn ? "function" : "missing"));
     }
 
+    dump_global_lists("preinvoke", T);
     if (!schedule_closure(T, "spawn", error)) return false;
     return true;
 }
