@@ -2395,12 +2395,17 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // S8.42 Step B4: diff showed stacksize/preload bytes swapped
     // vs client; lobject.h declaration order fixed this commit.
     // Inner back to Step B single payload CALL (__exeki_alive()).
-    // S8.43 Step B5: B4 header bytes matched yet still died before
-    // l_alive; f-swap patch below points alive f at task.wait's
-    // image f to discriminate call-target validation vs env/q0/q8.
+    // S8.45 Phase 1 invert-control skeleton: client-native-only
+    // loop (task.wait + global toggle via mapped LOADN/SUB/
+    // SETGLOBAL/JUMPBACK; ADD is unmapped). No payload C calls
+    // from client bytecode. Payload sampler thread below reads
+    // __exeki_ticks to prove iteration across frames.
     static const char* pump_source =
         "return function()\n"
-        "    return __exeki_alive()\n"
+        "    while true do\n"
+        "        __exeki_wait()\n"
+        "        __exeki_ticks = 1 - __exeki_ticks\n"
+        "    end\n"
         "end\n";
 
     dump_global_lists("start", L);
@@ -2440,6 +2445,9 @@ bool schedule_pump(lua_State* L, std::string& error) {
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
     set_global(T, "__exeki_alive", l_alive, nullptr);
+    // S8.45: skeleton toggle counter, payload-written pre-spawn.
+    lua_pushinteger(T, 0);
+    lua_setglobal(T, "__exeki_ticks");
     dump_global_lists("setglobals", T);
 
     // Discriminator for task lookup: root API lookup, root raw content
@@ -2620,39 +2628,8 @@ bool schedule_pump(lua_State* L, std::string& error) {
                           static_cast<unsigned long long>(expected_f));
             emit("status", "", fbuf);
         }
-        // S8.43 Step B5 f-swap discriminator: point __exeki_alive's
-        // f (+0x28) at task.wait's client-image f. Survival ->
-        // precall accepts our header/env/gclist and gates only on
-        // f in client image (call-target validation CONFIRMED ->
-        // invert-control redesign). Death -> env or q0/q8 field
-        // incriminated; extended cldump above shows the diff.
-        {
-            uint64_t image_f = 0;
-            lua_getglobal(T, "__exeki_wait");
-            if (lua_isfunction(T, -1)) {
-                const uint64_t waddr = reinterpret_cast<uint64_t>((T->top - 1)->value.gc);
-                if (waddr && readable(waddr + 0x28, sizeof(image_f))) {
-                    read_block(waddr + 0x28, &image_f, sizeof(image_f));
-                }
-            }
-            lua_pop(T, 1);
-            uint64_t old_f = 0;
-            lua_getglobal(T, "__exeki_alive");
-            if (lua_isfunction(T, -1) && image_f) {
-                const uint64_t aaddr = reinterpret_cast<uint64_t>((T->top - 1)->value.gc);
-                if (aaddr && readable(aaddr + 0x28, sizeof(old_f))) {
-                    read_block(aaddr + 0x28, &old_f, sizeof(old_f));
-                    std::memcpy(reinterpret_cast<void*>(aaddr + 0x28), &image_f, sizeof(image_f));
-                }
-            }
-            lua_pop(T, 1);
-            char pbuf2[256] = {};
-            std::snprintf(pbuf2, sizeof(pbuf2),
-                          "initializing: cldump alive-f-patched from=0x%llx to=0x%llx",
-                          static_cast<unsigned long long>(old_f),
-                          static_cast<unsigned long long>(image_f));
-            emit("status", "", pbuf2);
-        }
+        // S8.45: S8.43 f-swap patch removed (diagnostic complete:
+        // call-target validation confirmed, see log S8.44).
     }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned
@@ -2676,6 +2653,28 @@ bool schedule_pump(lua_State* L, std::string& error) {
 
     dump_global_lists("preinvoke", T);
     if (!schedule_closure(T, "spawn", error)) return false;
+    // S8.45 payload-side sampler (diagnostic): after 10s, sample
+    // the toggle global 8x25ms apart and emit thread status. T is
+    // suspended in task.wait between frames; a small race window
+    // exists if the scheduler resumes T concurrently on read.
+    std::thread([T]() {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        if (g_shutdown.load()) return;
+        const int status = lua_status(T);
+        char samples[64] = {};
+        int sn = 0;
+        for (int i = 0; i < 8; ++i) {
+            lua_getglobal(T, "__exeki_ticks");
+            const int v = lua_tonumber(T, -1) > 0.5 ? 1 : 0;
+            lua_pop(T, 1);
+            sn += std::snprintf(samples + sn, sizeof(samples) - sn, "%s%d", i ? "," : "", v);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        char buf[192] = {};
+        std::snprintf(buf, sizeof(buf), "initializing: skeleton ticks10s status=%d samples=%s",
+                      status, samples);
+        emit("status", "", buf);
+    }).detach();
     return true;
 }
 

@@ -1672,6 +1672,24 @@ per attach (reset at warmup/service install), drop RIP deref
 hardening removes the confounder so next death signature is
 attributable.
 
+### 8.45 Phase 1 invert-control skeleton: client-native wait/toggle loop + payload sampler
+
+This commit (on top of S8.44 VEH hardening): pump inner =
+while-true loop calling only client-native __exeki_wait and
+toggling __exeki_ticks = 1 - __exeki_ticks (mapped opcodes
+LOADB/JUMPIFNOT/JUMPBACK/LOADN/SUB/SETGLOBAL; ADD unmapped,
+avoided). __exeki_ticks initialized 0 pre-spawn. No payload C
+calls from client bytecode (f-swap patch removed). Payload
+detached sampler thread reads ticks+lua_status after 10s
+(8 samples x25ms) and emits "skeleton ticks10s". Falsification:
+samples alternating + status=LUA_YIELD + process alive ->
+loop iterates across frames under client VM with zero payload
+C calls; Phase 2 (table-flag dispatch of user closures) next.
+Constant samples / status dead / silent death -> loop opcode
+or wait-resume issue; inner-words dump localizes. Scripts
+still cannot execute in Phase 1 by design (no dispatch yet);
+ready-but-dead remains expected until Phase 2.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
