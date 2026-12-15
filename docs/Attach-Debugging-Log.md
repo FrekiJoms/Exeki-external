@@ -1623,6 +1623,30 @@ Steps C/D. Death before l_alive with matching bytes ->
 call-target validation (f must be in client image); invert
 control redesign next, do not re-litigate header fields.
 
+### 8.43 B4 died with matching header bytes; B5 f-swap discriminator
+
+Live run on bdd10cc (#145, build Dec 15 2026 15:12:33; PID
+9368): cldump alive pre=20 stk=0 now matches wait(client)
+pre=20 stk=0; q20 == &field both; alive-expected-f ==
+0x1e00121f0 == q28 (assignment verified). Still died silently
+after task invoke-call: no entered l_alive, no invoke-returned,
+no ready; PID gone. VEH captured a death-time line with the
+usual bogus rip=0 context -- no usable signature. Byte-order
+hypothesis FALSIFIED as sole cause (swap retained: wire layout
+now client-correct regardless). Remaining diffs vs client
+closures: (1) f location -- payload manual-map img=0 vs image
+img=1 (call-target validation prime suspect), (2) env --
+T->gt sandbox vs root gt, (3) q0/q8 (next/gclist) not yet
+dumped. B5 (this commit): cldump extended with q0/q8; pre-
+spawn patch of __exeki_alive +0x28 to task.wait's image f
+(alive-f-patched emit), inner unchanged (__exeki_alive() now
+executes task.wait code). Survival (invoke-returned 0 + ready)
+-> precall accepts header/env/gclist, gates only on f in
+client image: call-target validation CONFIRMED, invert-control
+redesign next (payload-driven execution; Lua shims for print
+etc.). Identical death -> env or q0/q8 field incriminated;
+extended dump shows the diff, fix that field.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

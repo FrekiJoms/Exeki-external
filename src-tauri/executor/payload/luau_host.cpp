@@ -2387,6 +2387,9 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // S8.42 Step B4: diff showed stacksize/preload bytes swapped
     // vs client; lobject.h declaration order fixed this commit.
     // Inner back to Step B single payload CALL (__exeki_alive()).
+    // S8.43 Step B5: B4 header bytes matched yet still died before
+    // l_alive; f-swap patch below points alive f at task.wait's
+    // image f to discriminate call-target validation vs env/q0/q8.
     static const char* pump_source =
         "return function()\n"
         "    return __exeki_alive()\n"
@@ -2584,9 +2587,10 @@ bool schedule_pump(lua_State* L, std::string& error) {
             if (ok) std::memcpy(q, raw, sizeof(q));
             char buf[640] = {};
             std::snprintf(buf, sizeof(buf),
-                          "initializing: cldump %s addr=0x%llx ok=%d isC=%u pre=%u stk=%u nup=%u env=0x%llx q18=0x%llx q20=0x%llx f20=0x%llx q28=0x%llx img=%d",
+                          "initializing: cldump %s addr=0x%llx ok=%d isC=%u pre=%u stk=%u nup=%u q0=0x%llx q8=0x%llx env=0x%llx q18=0x%llx q20=0x%llx f20=0x%llx q28=0x%llx img=%d",
                           tag, static_cast<unsigned long long>(addr), ok ? 1 : 0,
                           ok ? raw[3] : 0, ok ? raw[4] : 0, ok ? raw[5] : 0, ok ? raw[6] : 0,
+                          static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
                           static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]),
                           static_cast<unsigned long long>(q[4]),
                           static_cast<unsigned long long>(addr + 0x20),
@@ -2607,6 +2611,39 @@ bool schedule_pump(lua_State* L, std::string& error) {
             std::snprintf(fbuf, sizeof(fbuf), "initializing: cldump alive-expected-f=0x%llx",
                           static_cast<unsigned long long>(expected_f));
             emit("status", "", fbuf);
+        }
+        // S8.43 Step B5 f-swap discriminator: point __exeki_alive's
+        // f (+0x28) at task.wait's client-image f. Survival ->
+        // precall accepts our header/env/gclist and gates only on
+        // f in client image (call-target validation CONFIRMED ->
+        // invert-control redesign). Death -> env or q0/q8 field
+        // incriminated; extended cldump above shows the diff.
+        {
+            uint64_t image_f = 0;
+            lua_getglobal(T, "__exeki_wait");
+            if (lua_isfunction(T, -1)) {
+                const uint64_t waddr = reinterpret_cast<uint64_t>((T->top - 1)->value.gc);
+                if (waddr && readable(waddr + 0x28, sizeof(image_f))) {
+                    read_block(waddr + 0x28, &image_f, sizeof(image_f));
+                }
+            }
+            lua_pop(T, 1);
+            uint64_t old_f = 0;
+            lua_getglobal(T, "__exeki_alive");
+            if (lua_isfunction(T, -1) && image_f) {
+                const uint64_t aaddr = reinterpret_cast<uint64_t>((T->top - 1)->value.gc);
+                if (aaddr && readable(aaddr + 0x28, sizeof(old_f))) {
+                    read_block(aaddr + 0x28, &old_f, sizeof(old_f));
+                    std::memcpy(reinterpret_cast<void*>(aaddr + 0x28), &image_f, sizeof(image_f));
+                }
+            }
+            lua_pop(T, 1);
+            char pbuf2[256] = {};
+            std::snprintf(pbuf2, sizeof(pbuf2),
+                          "initializing: cldump alive-f-patched from=0x%llx to=0x%llx",
+                          static_cast<unsigned long long>(old_f),
+                          static_cast<unsigned long long>(image_f));
+            emit("status", "", pbuf2);
         }
     }
 
