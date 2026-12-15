@@ -1458,9 +1458,28 @@ GETIMPORT=57, RETURN=16, JUMPBACK=5, SUB=15 confirmed.
 Vendored GETGLOBAL is already 2-word (getOpLength=2), so no
 stream length changes: pure byte0 remaps. Changes (this
 commit): encoder entries above; inner-proto word dump after
-extraction for post-mortem dispatch simulation. Falsification:
-next attach must reach entered l_alive (GETGLOBAL 242 + CALL
-163 + JUMPIFNOT 220 first-insn path).
+extraction for post-mortem dispatch simulation.
+
+### 8.36 Compiler emits GETIMPORT not GETGLOBAL; JUMPBACK=181 (stored5 is JUMPX)
+
+Live run on c2beca3 (pid 19020, CLI inject): still silent death
+after invoke-call, no fault line. The new inner-words dump is
+decisive: stream is [12,0,0,0]+aux, CALL163, JUMPIFNOT220,
+[12,0,0,0]+aux, CALL163, [12,0,0,0]+aux, CALL163, JUMPBACK,
+RETURN. Opcode 12 = vendored LOP_GETIMPORT identity-passed by
+the encoder (no case) -> client stored12 routes to the
+fail-fast default handler (class94). The vendored compiler at
+optimizationLevel=1 emits GETIMPORT (2-word, aux path
+0x40000000|(kidx<<21)) for our __exeki_* globals, not
+GETGLOBAL. Client GETIMPORT handler = stored57 (confirmed:
+k[B] cache check + aux-path resolver call; proto ground truth
+[57,A,B,0]+aux). Also: 4247-proto scan found zero op5 loopback
+words in s16 or s24 encoding -> client compiler never emits
+byte5; stored5 handler (GC prelude + sar8) is JUMPX (E=s24),
+and loopbacks use the s16 unconditional JUMP handler (181,
+movsx word[pc+2]). Changes (this commit): encoder adds
+LOP_GETIMPORT->57, LOP_JUMPBACK 5->181, LOP_JUMPX->5.
+Falsification: next attach must show entered l_alive.
 
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 

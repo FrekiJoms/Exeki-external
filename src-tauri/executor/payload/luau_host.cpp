@@ -341,8 +341,10 @@ public:
             case LOP_CALL: stored = 163; break;       // 1-word CALL (B=0 -> top nargs)
             case LOP_RETURN: stored = 16; break;
             case LOP_LOADK: stored = 206; break;
+            case LOP_GETIMPORT: stored = 57; break;   // S8.36: compiler emits GETIMPORT (not GETGLOBAL) for globals; was identity 12 = client fail-fast default -> silent death at first insn
             case LOP_JUMP: stored = 181; break;       // unconditional sD jump
-            case LOP_JUMPBACK: stored = 5; break;
+            case LOP_JUMPBACK: stored = 181; break;   // S8.36: client has no s16 loopback handler; stored5 is JUMPX (s24 sar8). 4247-proto scan: zero op5 loopbacks in either encoding.
+            case LOP_JUMPX: stored = 5; break;        // s24 E-field jump (sar8 handler)
             case LOP_JUMPIF: stored = 64; break;      // jumps when truthy
             case LOP_JUMPIFNOT: stored = 220; break;  // jumps when falsy
             case LOP_SUB: stored = 15; break;
