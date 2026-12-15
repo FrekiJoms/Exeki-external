@@ -381,7 +381,15 @@ std::string compile_chunk(const std::string& source) {
 
     Luau::CompileOptions options;
     options.debugLevel = 2;
-    options.optimizationLevel = 1;
+    // S8.37: opt level 0 so globals compile to GETGLOBAL (client 242,
+    // env hash probe, C=compile-time hash byte) instead of GETIMPORT.
+    // GETIMPORT relies on load-time import resolution into k[B]
+    // (resolveImportSafe safeenv branch); with our thread env that
+    // leaves k[B]=nil and the client slow-path resolver dies
+    // silently before the first host call (pid 19068, build 7ba1cf3:
+    // stream correct, still fail-fast after invoke-call). Opt 0 also
+    // avoids FASTCALL emission for user scripts (unmapped -> fail-fast).
+    options.optimizationLevel = 0;
     options.mutableGlobals = mutable_globals;
     options.vectorLib = "Vector3";
     options.vectorCtor = "new";

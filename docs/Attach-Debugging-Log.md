@@ -1481,6 +1481,27 @@ movsx word[pc+2]). Changes (this commit): encoder adds
 LOP_GETIMPORT->57, LOP_JUMPBACK 5->181, LOP_JUMPX->5.
 Falsification: next attach must show entered l_alive.
 
+### 8.37 GETIMPORT load-time resolution unreliable here; compile at opt level 0
+
+Live run on 7ba1cf3 (pid 19068): stream now fully mapped
+(57,163,220,181,16) yet still silent fail-fast death ~145ms
+after invoke-call, no l_alive, no fault line. Vendored loader
+pre-resolves imports only on the safeenv branch
+(resolveImportSafe: !safeenv -> k[B]=nil); with our sandbox
+thread env the slots stay nil and the client GETIMPORT
+slow-path resolver dies before the first host call. Fix (this
+commit): compile_chunk optimizationLevel 1->0, so
+compileExprGlobal emits GETGLOBAL (242; emitABC with
+C=getStringHash(name) byte + aux kidx, matching the client
+handler's env-hash probe exactly) and index chains emit
+GETTABLEKS instead of GETIMPORT chains; FASTCALL emission is
+also suppressed at opt 0 (unmapped fastcall variants would
+fail-fast in user scripts). GETIMPORT->57 mapping retained
+(harmless; no longer emitted). Falsification: next attach
+must show entered l_alive (242 slow/fast env probe) then
+l_pump; death after l_pump markers would incriminate
+CALL163 precall or task.wait yield instead.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
