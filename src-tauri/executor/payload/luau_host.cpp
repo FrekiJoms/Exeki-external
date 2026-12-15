@@ -2384,9 +2384,12 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // identical death incriminates CALL163/precall generally.
     // S8.41 Step B3: B2 survived to ready (PID 9532); inner kept,
     // cldump below diffs payload vs client C-closure headers.
+    // S8.42 Step B4: diff showed stacksize/preload bytes swapped
+    // vs client; lobject.h declaration order fixed this commit.
+    // Inner back to Step B single payload CALL (__exeki_alive()).
     static const char* pump_source =
         "return function()\n"
-        "    return __exeki_wait()\n"
+        "    return __exeki_alive()\n"
         "end\n";
 
     dump_global_lists("start", L);
@@ -2594,6 +2597,17 @@ bool schedule_pump(lua_State* L, std::string& error) {
         };
         dump_cclosure("__exeki_alive", "alive(payload)");
         dump_cclosure("__exeki_wait", "wait(client)");
+        // S8.42: verify q28 assignment landed at +0x28 (vs &l_alive).
+        {
+            auto fp = &l_alive;
+            static_assert(sizeof(fp) == sizeof(uint64_t), "function pointer size");
+            uint64_t expected_f = 0;
+            std::memcpy(&expected_f, &fp, sizeof(expected_f));
+            char fbuf[128] = {};
+            std::snprintf(fbuf, sizeof(fbuf), "initializing: cldump alive-expected-f=0x%llx",
+                          static_cast<unsigned long long>(expected_f));
+            emit("status", "", fbuf);
+        }
     }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned

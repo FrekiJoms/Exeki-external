@@ -1596,6 +1596,33 @@ inner waits/polls a Luau table flag, calls user closures
 Lua-to-Lua, print etc. become Lua shims). Field diff ->
 fix that initializer field, then Step B retest.
 
+### 8.42 B3 header diff CONFIRMED: stacksize/preload bytes swapped vs client; B4 swap + Step B retest
+
+Live run on 908e3ec (#144, build Dec 15 2026 14:30:25; PID
+8540; first attempt on 15324 stalled pre-connect -- service
+thread flake, connector-confirmed dead, no data): invoke-
+returned 0 -> ready, process alive. cldump: alive(payload)
+isC=1 pre=0 stk=20 nup=0, q20 == &field, q28 payload ptr
+(img=0); wait(client) isC=1 pre=20 stk=0 nup=0, q20 == &field,
+q28 image ptr (img=1). CONFIRMED: vendored Closure declares
+preload@+0x04/stacksize@+0x05, client C closures carry
+stacksize=20@+0x04/preload=0@+0x05 -- client precall-C reads
+stacksize=0, preload=20 from our closures. Cont encoding,
+debugname, isC/nupvalues all match. Scripts hanging on B3 is
+expected diagnostic behavior (no l_pump drain; Roblox stayed
+responsive, CPU flat). B4 (this commit): swap stacksize/
+preload declaration order in lobject.h Closure (vendored
+consumers use field names: precallC ccl->stacksize at
+lvmexecute.cpp:286,296; writers lfunc.cpp:93-94,109-110,
+lvmload.cpp:584 -- no semantic change, wire layout now
+client-ordered); inner back to Step B `return __exeki_alive()`;
+cldump retained + expected-&l_alive emit to verify q28
+assignment at +0x28. Falsification: cldump pre=20 stk=0 and
+entered l_alive + ready -> byte order was the killer; proceed
+Steps C/D. Death before l_alive with matching bytes ->
+call-target validation (f must be in client image); invert
+control redesign next, do not re-litigate header fields.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

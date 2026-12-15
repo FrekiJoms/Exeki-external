@@ -433,8 +433,12 @@ typedef struct Closure
 {
     CommonHeader;
     uint8_t isC; // 0x03
-    uint8_t preload; // 0x04
-    uint8_t stacksize; // 0x05
+    // S8.42: client order is stacksize@+0x04, preload@+0x05 (live
+    // cldump PID 8540: task.wait closure bytes 20,0 vs ours 0,20).
+    // Vendored consumers use field names, so swapping declarations
+    // fixes the wire layout with no semantic change internally.
+    uint8_t stacksize; // 0x04
+    uint8_t preload; // 0x05
     uint8_t nupvalues; // 0x06
     GCObject* gclist; // 0x08
     struct LuaTable* env; // 0x10
