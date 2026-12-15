@@ -1543,6 +1543,30 @@ is downstream (loop opcodes 220/181, pump body, task.wait;
 Steps C/D). Silent death before entered l_alive -> precall-C /
 call-target validation (H1); debug that layer, stop opcode work.
 
+### 8.40 Step B died 2/2 before l_alive; Step B2 client-native CALL control
+
+Live runs on 80b3f3d (#142, build Dec 15 2026 13:04:35; PIDs
+15036, 9568): inner words 480000f2 00000000 000100a3 00000010
+(GETGLOBAL242 + aux + CALL163 A=0,B=1,C=0 + RETURN), k0:t5.
+Both died silently after task invoke-call: no invoke-returned,
+no entered l_alive (marker emits synchronously on entry,
+luau_host.cpp:2153-2155), no new VEH line (fault log unchanged
+since 20:50:16), no new WER (newest 20:51:51 predates attempts)
+-> termination-style death at precall-C dispatch, before payload
+code runs. Getter-only survived 3/3, single payload-C CALL died
+2/2: H1 (precall-C / call-target) SUPPORTED, not yet separated
+from a general CALL163/precall failure. Step B2 (this commit):
+inner = `return __exeki_wait()` -- single CALL to the
+client-native task.wait C closure (f inside client image;
+copied into T globals before compile). Survival ->
+killer is payload-image f (call-target validation or
+C-closure header mismatch); fix direction inverts control:
+payload threads drive pcall/resume, client VM stops calling
+payload C. Identical death -> CALL163 handler / precall frame
+semantics; disassemble handler next. Note: wait yields once,
+so survival shows as invoke-returned 0 + ready; the resumed
+return next frame is not itself logged.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

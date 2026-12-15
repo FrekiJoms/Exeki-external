@@ -2375,16 +2375,16 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // non-vararg function (extracted host-side below), skipping the
     // main chunk's PREPVARARGS prologue that dies under the client
     // VM before the first host call.
-    // S8.39 Step B diagnostic: single host CALL (__exeki_alive()
-    // once, no loop, no __exeki_pump/__exeki_wait). Getter-only
-    // (S8.38) survived to ready on #141, so GETGLOBAL/precall-inner
-    // are cleared; survival here clears CALL-into-host-C once and
-    // moves suspicion to loop opcodes / pump / wait (Steps C/D);
-    // silent death before entered l_alive incriminates precall-C /
-    // call-target validation from the scheduler thread.
+    // S8.40 Step B2 control diagnostic: single CALL to a
+    // client-native C closure (__exeki_wait = client's own
+    // task.wait, f inside the client image). Step B (payload
+    // __exeki_alive()) died 2/2 silently before entered l_alive.
+    // Survival here incriminates payload-image f pointers
+    // (call-target validation or C-closure header mismatch);
+    // identical death incriminates CALL163/precall generally.
     static const char* pump_source =
         "return function()\n"
-        "    return __exeki_alive()\n"
+        "    return __exeki_wait()\n"
         "end\n";
 
     dump_global_lists("start", L);
