@@ -1647,6 +1647,31 @@ redesign next (payload-driven execution; Lua shims for print
 etc.). Identical death -> env or q0/q8 field incriminated;
 extended dump shows the diff, fix that field.
 
+### 8.44 B5 CONFIRMED call-target validation; VEH recorder hardened (storm/hang amplifier)
+
+Live run on 0342cb5 (#146, build Dec 15 2026 15:37:54; PID
+1188): alive-f-patched from=0x1e0012210 to=0x7ff62714d4f0 ->
+invoke-returned 0 -> ready, process alive. Identical closure
+(header/env/q0/q8 all tolerated) lives with image f, dies 4/4
+with payload f: CONFIRMED client precall gates on f in client
+image. No header fix can make client bytecode call payload C;
+invert-control redesign required (S8.45 skeleton next). Also:
+PID 19152 (prior attempt) produced 149 VEH lines in ~1s
+(23:59:16-17, many client threads, breakpoint + execute faults)
+then died; PID 1188 died silently ~00:09:30-00:10:22 after a
+script attempt (no new fault lines, no WER). Scripts cannot
+run on diagnostic builds regardless (no l_pump drain). VEH
+audit CONFIRMED hazard: first-chance handler on all threads,
+fopen/fprintf per fault, direct RIP deref after VirtualQuery,
+no reentrancy guard/rate limit, armed forever -- fault bursts
+stall in handler IO (hang) and handler faults recurse. Fix
+(this commit): record only C0000005/C000001D, budget 25 records
+per attach (reset at warmup/service install), drop RIP deref
+(rip_bytes always none). Trigger of PID 1188/19152 deaths
+(handler stall vs Hyperion delayed termination) UNVERIFIED;
+hardening removes the confounder so next death signature is
+attributable.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

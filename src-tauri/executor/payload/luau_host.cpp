@@ -2260,6 +2260,11 @@ int l_pump(lua_State* L) {
 const char* g_pump_stage = "";
 volatile bool g_pump_fault_active = false;
 bool g_pump_veh_installed = false;
+// S8.44: record budget. The recorder runs in first-chance VEH context on
+// arbitrary client threads; unbounded fopen-per-fault turned PID 19152's
+// fault burst (149 lines/1s) into a handler stall/hang. Budget caps IO.
+std::atomic<int> g_fault_records{0};
+constexpr int kMaxFaultRecords = 25;
 
 // Disarm on every warmup failure exit. Without this the permanent VEH
 // stayed active with stage frozen at "spawn", so the next unrelated
@@ -2283,7 +2288,13 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
     // with pid + wall-clock time so lines can be attributed across
     // back-to-back attaches. See log §8.24.
     const unsigned long code = static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode);
-    if (code == 0xE06D7363ul || code == 0x406D1388ul) {
+    // S8.44: record only genuine hardware faults, budgeted. Breakpoints
+    // (0x80000003), DBG_* and other routine client exceptions previously
+    // flooded the log and stalled faulting threads in fopen (PID 19152).
+    if (code != 0xC0000005ul && code != 0xC000001Dul) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_fault_records.fetch_add(1, std::memory_order_relaxed) >= kMaxFaultRecords) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // For AVs, ExceptionInformation[1] is the faulting address -- the
@@ -2303,12 +2314,9 @@ LONG CALLBACK pump_fault_handler(EXCEPTION_POINTERS* info) {
         if (rip && VirtualQuery(reinterpret_cast<LPCVOID>(rip), &mbi, sizeof(mbi))) {
             rip_alloc_base = reinterpret_cast<uint64_t>(mbi.AllocationBase);
         }
-        if (rip && mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rip);
-            for (int i = 0; i < 16; ++i) {
-                std::snprintf(rip_bytes + i * 2, 3, "%02x", bytes[i]);
-            }
-        }
+        // S8.44: no direct RIP dereference -- the page can become
+        // guard/noaccess between VirtualQuery and read, faulting the
+        // handler itself (recursion/storm). rip_bytes stays "none".
     }
     const char* temp = std::getenv("TEMP");
     char path[280] = {};
@@ -2687,6 +2695,7 @@ void warmup_loop() {
     // (e.g. PID 12396 stopping at attempt 5) left no trace at all.
     g_pump_stage = "scan";
     g_pump_fault_active = true;
+    g_fault_records.store(0, std::memory_order_relaxed); // S8.44 per-attach budget
     if (!g_pump_veh_installed) {
         AddVectoredExceptionHandler(1, pump_fault_handler);
         g_pump_veh_installed = true;
@@ -2862,6 +2871,7 @@ bool HostInitialize(const LaunchArgs& args, std::shared_ptr<Pipe> pipe, HostEmit
     // service-loop faults before warmup previously left no trace.
     g_pump_stage = "service";
     g_pump_fault_active = true;
+    g_fault_records.store(0, std::memory_order_relaxed); // S8.44 per-attach budget
     if (!g_pump_veh_installed) {
         AddVectoredExceptionHandler(1, pump_fault_handler);
         g_pump_veh_installed = true;
