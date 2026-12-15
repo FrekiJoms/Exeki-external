@@ -2382,6 +2382,8 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // Survival here incriminates payload-image f pointers
     // (call-target validation or C-closure header mismatch);
     // identical death incriminates CALL163/precall generally.
+    // S8.41 Step B3: B2 survived to ready (PID 9532); inner kept,
+    // cldump below diffs payload vs client C-closure headers.
     static const char* pump_source =
         "return function()\n"
         "    return __exeki_wait()\n"
@@ -2554,6 +2556,44 @@ bool schedule_pump(lua_State* L, std::string& error) {
             }
             emit("status", "", cbuf);
         }
+    }
+
+    // S8.41 Step B3 diagnostic: raw C-closure header diff, payload
+    // (__exeki_alive) vs client-native (__exeki_wait), dumped before
+    // spawn so the surviving B2 inner still reaches ready. Client
+    // pattern (spawn dump): q18 TString*, q20 == &field (encoded
+    // NULL cont), q28 image f. Headers identical except f/env ->
+    // call-target validation; any other field diff -> fix the
+    // vendored initializer for that field.
+    {
+        auto dump_cclosure = [&](const char* gname, const char* tag) {
+            lua_getglobal(T, gname);
+            if (!lua_isfunction(T, -1)) {
+                emit("status", "", std::string("initializing: cldump ") + tag + " not-function");
+                lua_pop(T, 1);
+                return;
+            }
+            TValue* slot = T->top - 1;
+            const uint64_t addr = reinterpret_cast<uint64_t>(slot->value.gc);
+            uint8_t raw[0x38] = {};
+            uint64_t q[7] = {};
+            const bool ok = addr && readable(addr, sizeof(raw)) && read_block(addr, raw, sizeof(raw));
+            if (ok) std::memcpy(q, raw, sizeof(q));
+            char buf[640] = {};
+            std::snprintf(buf, sizeof(buf),
+                          "initializing: cldump %s addr=0x%llx ok=%d isC=%u pre=%u stk=%u nup=%u env=0x%llx q18=0x%llx q20=0x%llx f20=0x%llx q28=0x%llx img=%d",
+                          tag, static_cast<unsigned long long>(addr), ok ? 1 : 0,
+                          ok ? raw[3] : 0, ok ? raw[4] : 0, ok ? raw[5] : 0, ok ? raw[6] : 0,
+                          static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]),
+                          static_cast<unsigned long long>(q[4]),
+                          static_cast<unsigned long long>(addr + 0x20),
+                          static_cast<unsigned long long>(q[5]),
+                          (ok && pointer_in_client_image(q[5])) ? 1 : 0);
+            emit("status", "", buf);
+            lua_pop(T, 1);
+        };
+        dump_cclosure("__exeki_alive", "alive(payload)");
+        dump_cclosure("__exeki_wait", "wait(client)");
     }
 
     // Post-load task/spawn state (plan item 1): after luau_load interned

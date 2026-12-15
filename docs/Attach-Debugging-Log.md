@@ -1567,6 +1567,35 @@ semantics; disassemble handler next. Note: wait yields once,
 so survival shows as invoke-returned 0 + ready; the resumed
 return next frame is not itself logged.
 
+### 8.41 Step B2 survived: CALL/precall cleared; killer is payload C closures; Step B3 header diff
+
+Live run on 073d0b8 (#143, build Dec 15 2026 13:37:18; PID
+9532): inner words 8c0000f2 00000000 000100a3 00000010
+(GETGLOBAL __exeki_wait, CALL163, RETURN), k0:t5.
+invoke-returned status=0 -> ready; Roblox still alive and
+responding ~35 min later. CONFIRMED (live): CALL163 handler,
+precall-C and call-frame semantics work under the client VM for
+our compiled inner when the callee is a client-native C closure.
+Step B payload-C calls died 3/3 (15036, 9568, 17020) at the same
+point: the killer is specific to calling payload C closures.
+Source check: vendored luaF_newCclosure/pushcclosurek initialize
+through the client-rotated layout (debugname@+0x18 plain,
+cont@+0x20 VMValue3, f@+0x28 plain; lfunc.cpp:112-114,
+lapi.cpp:749-752), so header mismatch is not obvious; remaining
+suspects: (1) call-target validation of f against the client
+image (silent fail-fast fits), (2) env pointer (ours T->gt vs
+client root gt), (3) subtle field diff (stacksize byte,
+cont encoding assignment). A stage=runtime rip=0 VEH line at
+22:20:31 for PID 9532 is UNVERIFIED noise (process survived).
+Step B3 (this commit, dumps only, B2 inner retained): raw
+qword dump of __exeki_alive vs __exeki_wait closures pre-spawn
+(cldump lines: isC/pre/stk/nup bytes, env@+0x10, q18, q20 vs
+&field, q28 + in-image flag). Identical except f/env ->
+suspect 1/2: invert control (client VM never calls payload C;
+inner waits/polls a Luau table flag, calls user closures
+Lua-to-Lua, print etc. become Lua shims). Field diff ->
+fix that initializer field, then Step B retest.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
