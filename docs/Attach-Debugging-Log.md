@@ -1520,6 +1520,29 @@ call-target validation from scheduler thread); death ->
 GETGLOBAL-242 execution or inner precall layout. Temporary
 source; restore loop chunk next iteration.
 
+### 8.39 Getter-only survived to ready; ready-but-dead explained; Step B single-call diagnostic
+
+Live runs on b523d5d (#141, build Dec 15 2026 12:20:51; PIDs
+15380, 21568, 21912): all reached ready with invoke-returned
+status=0. Inner words size=3 (480000f2 00000000 00020010 =
+GETGLOBAL242 + aux + RETURN), ktag k0:t5. No entered l_alive /
+l_pump markers -- expected, the body makes no CALL. CONFIRMED:
+GETGLOBAL-242 execution, inner precall, proto/closure layout and
+task.spawn scheduling all survive client execution. Also
+CONFIRMED why scripts cannot execute and cancel appears broken
+on this build: ready is emitted on schedule_pump()==true alone
+(luau_host.cpp:2663-2667), but the getter-only inner returns
+immediately so l_pump never runs to drain g_queue (:2171-2177)
+or observe RunState.cancelled (:2180-2183; HostCancel only sets
+the flag, :2848-2851). Enqueued runs sit queued forever. This is
+diagnostic-build behavior, not a separate cancel bug. Step B
+(this commit): inner = `return __exeki_alive()` -- one host CALL,
+no loop, no pump/wait calls. Falsification: entered l_alive +
+invoke-returned 0 + ready -> CALL-into-host-C once works, killer
+is downstream (loop opcodes 220/181, pump body, task.wait;
+Steps C/D). Silent death before entered l_alive -> precall-C /
+call-target validation (H1); debug that layer, stop opcode work.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox

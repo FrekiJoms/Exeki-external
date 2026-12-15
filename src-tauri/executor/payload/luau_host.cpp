@@ -2375,15 +2375,16 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // non-vararg function (extracted host-side below), skipping the
     // main chunk's PREPVARARGS prologue that dies under the client
     // VM before the first host call.
-    // S8.38 DIAGNOSTIC (temporary): GETGLOBAL-only inner function.
-    // Pid 15484 (#140): correct stream (242,163,220,242,163,242,163,
-    // 181,16) still dies silently before l_alive with no VEH/WER
-    // trace. This variant removes the host CALL: survival incriminates
-    // CALL-into-host-C (precall/Hyperion call-target), death here
-    // incriminates GETGLOBAL-242 execution or inner precall.
+    // S8.39 Step B diagnostic: single host CALL (__exeki_alive()
+    // once, no loop, no __exeki_pump/__exeki_wait). Getter-only
+    // (S8.38) survived to ready on #141, so GETGLOBAL/precall-inner
+    // are cleared; survival here clears CALL-into-host-C once and
+    // moves suspicion to loop opcodes / pump / wait (Steps C/D);
+    // silent death before entered l_alive incriminates precall-C /
+    // call-target validation from the scheduler thread.
     static const char* pump_source =
         "return function()\n"
-        "    return __exeki_alive\n"
+        "    return __exeki_alive()\n"
         "end\n";
 
     dump_global_lists("start", L);
