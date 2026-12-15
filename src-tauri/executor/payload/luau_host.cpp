@@ -2375,12 +2375,15 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // non-vararg function (extracted host-side below), skipping the
     // main chunk's PREPVARARGS prologue that dies under the client
     // VM before the first host call.
+    // S8.38 DIAGNOSTIC (temporary): GETGLOBAL-only inner function.
+    // Pid 15484 (#140): correct stream (242,163,220,242,163,242,163,
+    // 181,16) still dies silently before l_alive with no VEH/WER
+    // trace. This variant removes the host CALL: survival incriminates
+    // CALL-into-host-C (precall/Hyperion call-target), death here
+    // incriminates GETGLOBAL-242 execution or inner precall.
     static const char* pump_source =
         "return function()\n"
-        "    while __exeki_alive() do\n"
-        "        __exeki_pump()\n"
-        "        __exeki_wait()\n"
-        "    end\n"
+        "    return __exeki_alive\n"
         "end\n";
 
     dump_global_lists("start", L);
@@ -2530,6 +2533,25 @@ bool schedule_pump(lua_State* L, std::string& error) {
                                     (unsigned)reinterpret_cast<const uint32_t*>(inner->code)[wi]);
             }
             emit("status", "", pbuf);
+            // S8.38: dump inner k tags + closure header bytes to
+            // discriminate GETIMPORT/GETGLOBAL cache state and
+            // precall-visible layout at the death point.
+            char kbuf[512] = {};
+            int kn = std::snprintf(kbuf, sizeof(kbuf), "initializing: pump inner ktags:");
+            const int klim = inner->sizek < 8 ? inner->sizek : 8;
+            for (int ki = 0; ki < klim && kn > 0 && kn < (int)sizeof(kbuf); ++ki) {
+                uint32_t tag = 0;
+                std::memcpy(&tag, reinterpret_cast<const uint8_t*>(inner->k) + ki * 16 + 12, 4);
+                kn += std::snprintf(kbuf + kn, sizeof(kbuf) - kn, " k%d:t%u", ki, tag);
+            }
+            emit("status", "", kbuf);
+            char cbuf[512] = {};
+            int cn = std::snprintf(cbuf, sizeof(cbuf), "initializing: pump inner clbytes:");
+            const uint8_t* clb = reinterpret_cast<const uint8_t*>(inner_cl);
+            for (int bi = 0; bi < 32 && cn > 0 && cn < (int)sizeof(cbuf); ++bi) {
+                cn += std::snprintf(cbuf + cn, sizeof(cbuf) - cn, " %02x", clb[bi]);
+            }
+            emit("status", "", cbuf);
         }
     }
 

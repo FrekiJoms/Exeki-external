@@ -1502,6 +1502,24 @@ must show entered l_alive (242 slow/fast env probe) then
 l_pump; death after l_pump markers would incriminate
 CALL163 precall or task.wait yield instead.
 
+### 8.38 Still silent death on correct stream; diagnostic GETGLOBAL-only chunk
+
+Live run on 25fbe24 (pid 15484, build Dec 15 11:35:22): inner
+words now exactly [242,163,220,242,163,242,163,181,16] stream
+shape (GETGLOBALs at words 0/4/7 with aux kidx 0/1/2, C=hash
+bytes 0x48/0x2c/0x8c), sentinel intact, yet silent death after
+invoke-call: no l_alive, no VEH line (handler logs all codes
+while armed), no WER archive entry for this death (previous
+pid 9532 scan death did produce one) -> termination-style death
+(fail-fast bypassing first-chance or Hyperion TerminateProcess
+on cross-boundary call), not a catchable AV. Diagnostic build
+(this commit): pump inner reduced to `return __exeki_alive`
+(GETGLOBAL only, no host CALL) + inner k-tag and closure-header
+dumps. Survival -> killer is CALL into host C (precall-C /
+call-target validation from scheduler thread); death ->
+GETGLOBAL-242 execution or inner precall layout. Temporary
+source; restore loop chunk next iteration.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
