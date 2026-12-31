@@ -2395,16 +2395,28 @@ bool schedule_pump(lua_State* L, std::string& error) {
     // S8.42 Step B4: diff showed stacksize/preload bytes swapped
     // vs client; lobject.h declaration order fixed this commit.
     // Inner back to Step B single payload CALL (__exeki_alive()).
-    // S8.45 Phase 1 invert-control skeleton: client-native-only
-    // loop (task.wait + global toggle via mapped LOADN/SUB/
-    // SETGLOBAL/JUMPBACK; ADD is unmapped). No payload C calls
-    // from client bytecode. Payload sampler thread below reads
-    // __exeki_ticks to prove iteration across frames.
+    // S8.45 Phase 1 skeleton; S8.46 fix: the toggle expression
+    // emitted unmapped LOP_SUBRK (syscall trace: Compiler.cpp:2080
+    // constant-left path; encoder maps LOP_SUB only). S8.47
+    // Phase 2 dispatch: __exeki_state.fn (Luau closure, plain
+    // TValue) called/pcalled Lua-to-Lua under client VM; result
+    // phase/error written back to state fields. Client-native
+    // calls only (__exeki_wait, pcall); no payload C calls.
     static const char* pump_source =
         "return function()\n"
         "    while true do\n"
         "        __exeki_wait()\n"
-        "        __exeki_ticks = 1 - __exeki_ticks\n"
+        "        local fn = __exeki_state.fn\n"
+        "        if fn then\n"
+        "            __exeki_state.fn = nil\n"
+        "            local ok, err = pcall(fn)\n"
+        "            if ok then\n"
+        "                __exeki_state.phase = \"done\"\n"
+        "            else\n"
+        "                __exeki_state.phase = \"error\"\n"
+        "                __exeki_state.err = tostring(err)\n"
+        "            end\n"
+        "        end\n"
         "    end\n"
         "end\n";
 
@@ -2445,9 +2457,16 @@ bool schedule_pump(lua_State* L, std::string& error) {
     set_global(T, "__exeki_pump", l_pump, nullptr);
     set_global(T, "__exeki_status", l_status, nullptr);
     set_global(T, "__exeki_alive", l_alive, nullptr);
-    // S8.45: skeleton toggle counter, payload-written pre-spawn.
-    lua_pushinteger(T, 0);
-    lua_setglobal(T, "__exeki_ticks");
+    // S8.47: Phase 2 dispatch state table (payload-written
+    // pre-spawn; pump thread reads/writes fields between waits).
+    lua_newtable(T);
+    lua_pushnil(T);
+    lua_setfield(T, -2, "fn");
+    lua_pushstring(T, "idle");
+    lua_setfield(T, -2, "phase");
+    lua_pushstring(T, "");
+    lua_setfield(T, -2, "err");
+    lua_setglobal(T, "__exeki_state");
     dump_global_lists("setglobals", T);
 
     // Discriminator for task lookup: root API lookup, root raw content
@@ -2653,28 +2672,9 @@ bool schedule_pump(lua_State* L, std::string& error) {
 
     dump_global_lists("preinvoke", T);
     if (!schedule_closure(T, "spawn", error)) return false;
-    // S8.45 payload-side sampler (diagnostic): after 10s, sample
-    // the toggle global 8x25ms apart and emit thread status. T is
-    // suspended in task.wait between frames; a small race window
-    // exists if the scheduler resumes T concurrently on read.
-    std::thread([T]() {
-        std::this_thread::sleep_for(std::chrono::seconds(10));
-        if (g_shutdown.load()) return;
-        const int status = lua_status(T);
-        char samples[64] = {};
-        int sn = 0;
-        for (int i = 0; i < 8; ++i) {
-            lua_getglobal(T, "__exeki_ticks");
-            const int v = lua_tonumber(T, -1) > 0.5 ? 1 : 0;
-            lua_pop(T, 1);
-            sn += std::snprintf(samples + sn, sizeof(samples) - sn, "%s%d", i ? "," : "", v);
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        }
-        char buf[192] = {};
-        std::snprintf(buf, sizeof(buf), "initializing: skeleton ticks10s status=%d samples=%s",
-                      status, samples);
-        emit("status", "", buf);
-    }).detach();
+    // S8.47: sampler removed (raced T from a foreign thread, S8.46
+    // H5). Dispatch verification now writes through __exeki_state
+    // via HostEnqueue; the pump-thread poller below reads phase.
     return true;
 }
 

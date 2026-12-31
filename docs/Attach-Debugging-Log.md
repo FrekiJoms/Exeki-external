@@ -1690,6 +1690,44 @@ or wait-resume issue; inner-words dump localizes. Scripts
 still cannot execute in Phase 1 by design (no dispatch yet);
 ready-but-dead remains expected until Phase 2.
 
+### 8.46 Skeleton toggle emitted unmapped LOP_SUBRK; client force-updated to 0.751
+
+Source trace (2026-12-31, no live test possible): inner toggle
+`__exeki_ticks = 1 - __exeki_ticks` has a register RIGHT operand,
+so Compiler.cpp:2061-2070 (*RK fast path) is missed and the
+constant-left branch at :2080 emits LOP_SUBRK (upstream idx 71).
+RuntimeEncoder maps LOP_SUB->15 only; SUBRK passes through as
+stored 71, handler unidentified on 0.750 -> skeleton would
+fail-fast on its first toggle iteration even on a matching
+client. The S8.45 claim "mapped LOADN/SUB" was wrong for this
+expression shape. Also: sampler thread called lua_* on T from a
+foreign thread with no lock (race, impact unverified). Live
+client force-updated 0.750 -> 0.751 (version-dad5a61e875c45b3);
+no bundled profile matches, executor.rs refuses mismatch by
+design -- even a perfect build cannot attach today. TEMP logs
+absent (machine TEMP cleared); PID 19940 skeleton attempt
+stalled at locating ScriptContext (17/12 00:42), never reached
+the toggle, so SUBRK death is UNVERIFIED live, CONFIRMED by
+source trace. Recommendation adopted: fix code against pinned
+0.750 now, refresh 0.751 profile as a separate deliberate task.
+
+### 8.47 Phase 1 fix (field toggle) + Phase 2 dispatch via __exeki_state
+
+This commit: (a) toggle becomes boolean field write
+(__exeki_state ticks field) -- GETTABLEKS126/SETGLOBAL210/
+LOADB169, no arithmetic, no SUBRK; (b) __exeki_state table
+created pre-spawn {fn=nil, phase="idle", err=""}; (c) inner
+loop: wait -> read fn -> clear -> pcall(fn) (client-native
+pcall) -> write phase done/error + tostring(err); (d) sampler
+thread removed (foreign-thread lua_* race). Falsification on a
+matching-profile client: ready + skeleton state observable +
+no client death across frames -> Phase 2 dispatch path live;
+user scripts additionally gate on H6 (unmapped-opcode audit of
+wrap_source output) which may still fail-fast -- that audit is
+the next step if dispatch proves out. NOT built locally (no
+toolchain); CI first. Live test BLOCKED until 0.751 profile
+refresh lands.
+
 ### 8.32 Build fix: lgc.h include for setclvalue/isdead in luau_host
 
 CI run for d9c4f29 failed deterministically in the "Build Roblox
